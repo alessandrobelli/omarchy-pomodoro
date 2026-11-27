@@ -130,6 +130,7 @@ Panel {
   readonly property bool ticktickLogging: pref("ticktick", true) === true
   // { id, projectId, title, project } or null.
   readonly property var task: pref("task", null)
+  readonly property bool showMeter: pref("meter", true) === true
   readonly property int volume: clampInt(pref("volume", 60), 0, 100, 60)
   readonly property var presets: [25, 30, 50]
   readonly property bool customDuration: presets.indexOf(focusMinutes) === -1
@@ -342,6 +343,8 @@ Panel {
   property string taskQuery: ""
 
   function openPicker() {
+    view = "main"
+    openSection = "task"
     pickerOpen = true
     taskQuery = ""
     loadTasks()
@@ -706,6 +709,7 @@ Panel {
       "mpv", "--no-video", "--no-terminal", "--sid=no", "--loop-file=inf",
       "--ytdl-format=bestaudio/best",
       "--volume=" + root.volume,
+      "--audio-client-name=" + root.playerName,
       "--input-ipc-server=" + root.mpvSocket,
       "--force-media-title=Pomodoro · " + (channelName(playingUrl) || "music"),
       // Everything after this is a file or URL, never an option.
@@ -786,6 +790,25 @@ Panel {
 
   Component.onDestruction: if (mpvProc.running) stopMusic()
 
+  // ---- Audio meter: runs only while a panel is open and music is playing.
+
+  readonly property string playerName: "alessandrobelli-pomodoro"
+  readonly property string meterScript: Qt.resolvedUrl("meter.py").toString().replace(/^file:\/\//, "")
+  readonly property bool meterWanted: showMeter && opened && view === "main" && musicWanted
+  property var meterLevels: []
+
+  onMeterWantedChanged: if (!meterWanted) meterLevels = []
+
+  Process {
+    running: root.meterWanted
+    command: ["python3", "-I", root.meterScript, root.playerName]
+    stdout: SplitParser {
+      onRead: function(line) {
+        if (root.meterWanted) root.meterLevels = String(line).trim().split(" ").map(Number)
+      }
+    }
+  }
+
   // ---- Channel list editing.
 
   function addChannel(name, url) {
@@ -830,9 +853,398 @@ Panel {
   // ---- Panel UI.
 
   readonly property color fg: root.bar ? root.bar.foreground : Commons.Color.foreground
-  readonly property color dim: Qt.darker(fg, 1.4)
   readonly property string fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
-  readonly property bool typing: customField.activeFocus || nameField.activeFocus || urlField.activeFocus || taskSearchField.activeFocus
+
+  // The Alessandrite design: regions separate by surface steps rather than
+  // lines, and the active thing gets a fill plus a 3px accent bar. The steps are
+  // derived from the theme, so other themes get the same treatment; under
+  // Alessandrite they land on its own tokens.
+  readonly property QtObject skin: QtObject {
+    readonly property color bg: Commons.Color.popups.background
+    readonly property bool alessandrite: Qt.colorEqual(bg, "#293033")
+    readonly property color text: root.fg
+    readonly property color muted: alessandrite ? "#b4a793" : Qt.darker(root.fg, 1.35)
+    readonly property color faint: alessandrite ? "#9a8c7e" : Qt.darker(root.fg, 1.6)
+    readonly property color surface: Qt.darker(bg, 1.2)
+    readonly property color raised: Qt.lighter(bg, 1.25)
+    readonly property color hover: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.07)
+    readonly property color accent: Commons.Color.accent
+    readonly property string font: root.fontFamily
+    readonly property int gutter: Style.space(10)
+  }
+  readonly property bool typing: customField.activeFocus || breakField.activeFocus || nameField.activeFocus || urlField.activeFocus || taskSearchField.activeFocus
+
+  property string view: "main"      // main | settings
+  property string openSection: ""   // "", "task", "length", "music"; one at a time
+
+  readonly property bool tasksEnabled: hasToken && ticktickLogging
+  readonly property bool streamSelected: channels.some(function(c) { return c.url === channelUrl })
+
+  function showView(name) {
+    view = name
+    pickerOpen = false
+    scroller.contentY = 0
+    keyCatcher.forceActiveFocus()
+  }
+
+  function toggleSection(name) {
+    openSection = openSection === name ? "" : name
+    pickerOpen = false
+    keyCatcher.forceActiveFocus()
+    // With no task yet there is nothing to show but the picker.
+    if (openSection === "task" && !task) openPicker()
+  }
+
+  onOpenedChanged: if (!opened) {
+    view = "main"
+    pickerOpen = false
+  }
+
+  // A borderless button. Selected ones are filled and carry the accent bar,
+  // underneath for chips and down the left side for full-width rows.
+  component AButton: Rectangle {
+    id: aButton
+    property QtObject skin
+    property string iconText: ""
+    property string text: ""
+    property string tooltipText: ""
+    property bool selected: false
+    property bool filled: false
+    property bool row: false
+    property real iconSize: Style.font.icon
+    signal clicked()
+
+    implicitWidth: aContent.implicitWidth + Style.space(row || text === "" ? 16 : 24)
+    implicitHeight: Style.space(32)
+    color: selected ? skin.raised
+      : filled ? (aMouse.containsMouse ? Qt.tint(skin.raised, skin.hover) : skin.raised)
+      : aMouse.containsMouse ? skin.hover : "transparent"
+    opacity: enabled ? 1 : 0.4
+    Behavior on color { ColorAnimation { duration: Style.duration(120) } }
+
+    Row {
+      id: aContent
+      anchors.verticalCenter: parent.verticalCenter
+      x: aButton.row ? aButton.skin.gutter : Math.round((aButton.width - width) / 2)
+      spacing: Style.space(8)
+
+      Text {
+        id: aIcon
+        visible: aButton.iconText !== ""
+        anchors.verticalCenter: parent.verticalCenter
+        textFormat: Text.PlainText
+        text: aButton.iconText
+        color: aButton.selected ? aButton.skin.accent : aButton.skin.text
+        font.family: aButton.skin.font
+        font.pixelSize: aButton.iconSize
+      }
+      Text {
+        visible: aButton.text !== ""
+        anchors.verticalCenter: parent.verticalCenter
+        width: aButton.row ? Math.max(0, aButton.width - aButton.skin.gutter * 2 - (aIcon.visible ? aIcon.width + aContent.spacing : 0)) : implicitWidth
+        elide: Text.ElideRight
+        textFormat: Text.PlainText
+        text: aButton.text
+        color: aButton.selected || aButton.filled || aButton.row ? aButton.skin.text : aButton.skin.muted
+        font.family: aButton.skin.font
+        font.pixelSize: Style.font.bodySmall
+        font.weight: aButton.selected ? Font.DemiBold : Font.Normal
+      }
+    }
+
+    Rectangle {
+      visible: aButton.selected
+      anchors.left: parent.left
+      anchors.bottom: parent.bottom
+      width: aButton.row ? Style.space(3) : parent.width
+      height: aButton.row ? parent.height : Style.space(3)
+      color: aButton.skin.accent
+    }
+
+    MouseArea {
+      id: aMouse
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onClicked: aButton.clicked()
+    }
+
+    PanelToolTip {
+      visible: aButton.tooltipText !== "" && aMouse.containsMouse
+      text: aButton.tooltipText
+      fontFamily: aButton.skin.font
+    }
+  }
+
+  // Pick one of a few: equal cells filling the width.
+  component ASegments: Rectangle {
+    id: aSegments
+    property QtObject skin
+    property var options: []   // [{ value, label }]
+    property string value: ""
+    signal picked(string value)
+
+    implicitHeight: Style.space(32)
+    color: skin.bg
+
+    Row {
+      Repeater {
+        model: aSegments.options
+
+        AButton {
+          required property var modelData
+          width: aSegments.width / aSegments.options.length
+          height: aSegments.height
+          skin: aSegments.skin
+          text: modelData.label
+          selected: aSegments.value === String(modelData.value)
+          onClicked: aSegments.picked(String(modelData.value))
+        }
+      }
+    }
+  }
+
+  // A recessed field; the accent ring only shows while typing in it.
+  component AField: TextField {
+    id: aField
+    property QtObject skin
+    implicitHeight: Style.space(32)
+    leftPadding: skin.gutter
+    rightPadding: skin.gutter
+    foreground: skin.text
+    placeholderTextColor: skin.faint
+    font.family: skin.font
+    font.pixelSize: Style.font.bodySmall
+    background: Rectangle {
+      color: aField.skin.bg
+      radius: Style.space(4)
+      border.width: aField.activeFocus ? 2 : 0
+      border.color: aField.skin.accent
+    }
+  }
+
+  // Small uppercase label, as above Obsidian's properties.
+  component ALabel: Text {
+    property QtObject skin
+    textFormat: Text.PlainText
+    color: skin.muted
+    font.family: skin.font
+    font.pixelSize: Style.font.caption
+    font.capitalization: Font.AllUppercase
+    font.letterSpacing: 0.7
+  }
+
+  // A recessed panel around related controls.
+  component ACard: Rectangle {
+    id: aCard
+    property QtObject skin
+    default property alias content: aCardColumn.data
+    implicitHeight: aCardColumn.implicitHeight + Style.space(16)
+    radius: Style.space(8)
+    color: skin.surface
+
+    Column {
+      id: aCardColumn
+      x: aCard.skin.gutter
+      y: Style.space(8)
+      width: parent.width - aCard.skin.gutter * 2
+      spacing: Style.space(8)
+    }
+  }
+
+  component AMeter: Canvas {
+    id: aMeter
+    property QtObject skin
+    property var levels: []
+    readonly property int bands: 24
+    property var shown: []
+    property var peaks: []
+    property var holds: []
+
+    implicitHeight: Style.space(30)
+
+    onLevelsChanged: {
+      var nextShown = [], nextPeaks = [], nextHolds = []
+      for (var i = 0; i < bands; i++) {
+        var level = (levels[i] || 0) / 100
+        // Bars jump up at once and fall back gradually.
+        var bar = levels.length ? Math.max(level, (shown[i] || 0) - 0.09) : 0
+        var peak = peaks[i] || 0
+        var hold = holds[i] || 0
+        if (bar >= peak) { peak = bar; hold = 10 }
+        else if (hold > 0) hold -= 1
+        else peak = Math.max(bar, peak - 0.04)
+        nextShown.push(bar)
+        nextPeaks.push(levels.length ? peak : 0)
+        nextHolds.push(hold)
+      }
+      shown = nextShown
+      peaks = nextPeaks
+      holds = nextHolds
+      requestPaint()
+    }
+
+    onWidthChanged: requestPaint()
+
+    onPaint: {
+      var ctx = getContext("2d")
+      ctx.clearRect(0, 0, width, height)
+      var gap = 2, step = 3
+      var w = (width - gap * (bands - 1)) / bands
+      var rows = Math.floor(height / step)
+      for (var i = 0; i < bands; i++) {
+        var x = Math.round(i * (w + gap))
+        var bw = Math.round(i * (w + gap) + w) - x
+        // The bottom row stays lit faintly, so the meter is there in silence.
+        ctx.fillStyle = skin.raised
+        ctx.fillRect(x, height - 2, bw, 2)
+        ctx.fillStyle = skin.accent
+        var lit = Math.round((shown[i] || 0) * rows)
+        for (var r = 0; r < lit; r++) ctx.fillRect(x, height - r * step - 2, bw, 2)
+        var top = Math.round((peaks[i] || 0) * rows)
+        if (top > 0) {
+          ctx.fillStyle = skin.text
+          ctx.fillRect(x, height - (top - 1) * step - 2, bw, 2)
+        }
+      }
+    }
+  }
+
+  // A section that opens and closes; closed, it still says what's set.
+  component ASection: Rectangle {
+    id: aSection
+    property QtObject skin
+    property string title: ""
+    property string summary: ""
+    property bool expanded: false
+    default property alias content: aBody.data
+    signal clicked()
+
+    implicitHeight: aHeader.height + (expanded ? aBody.implicitHeight + Style.space(6) + skin.gutter : 0)
+    radius: Style.space(8)
+    color: expanded ? skin.surface : "transparent"
+    Behavior on color { ColorAnimation { duration: Style.duration(120) } }
+
+    Rectangle {
+      id: aHeader
+      width: parent.width
+      height: Style.space(34)
+      radius: Style.space(4)
+      color: aSection.expanded ? aSection.skin.raised
+        : aHeaderMouse.containsMouse ? aSection.skin.hover : "transparent"
+
+      Rectangle {
+        visible: aSection.expanded
+        width: Style.space(3)
+        height: parent.height
+        color: aSection.skin.accent
+      }
+      Text {
+        id: aChevron
+        x: aSection.skin.gutter
+        anchors.verticalCenter: parent.verticalCenter
+        textFormat: Text.PlainText
+        text: aSection.expanded ? "󰅀" : "󰅂"
+        color: aSection.skin.muted
+        font.family: aSection.skin.font
+        font.pixelSize: Style.font.body
+      }
+      Text {
+        id: aTitle
+        anchors.left: aChevron.right
+        anchors.leftMargin: Style.space(8)
+        anchors.verticalCenter: parent.verticalCenter
+        textFormat: Text.PlainText
+        text: aSection.title
+        color: aSection.skin.text
+        font.family: aSection.skin.font
+        font.pixelSize: Style.font.body
+        font.weight: aSection.expanded ? Font.DemiBold : Font.Normal
+      }
+      Text {
+        anchors.left: aTitle.right
+        anchors.leftMargin: Style.space(12)
+        anchors.right: parent.right
+        anchors.rightMargin: aSection.skin.gutter
+        anchors.verticalCenter: parent.verticalCenter
+        horizontalAlignment: Text.AlignRight
+        elide: Text.ElideRight
+        textFormat: Text.PlainText
+        text: aSection.summary
+        color: aSection.skin.muted
+        font.family: aSection.skin.font
+        font.pixelSize: Style.font.bodySmall
+      }
+      MouseArea {
+        id: aHeaderMouse
+        anchors.fill: parent
+        hoverEnabled: true
+        cursorShape: Qt.PointingHandCursor
+        onClicked: aSection.clicked()
+      }
+    }
+
+    Column {
+      id: aBody
+      visible: aSection.expanded
+      x: aSection.skin.gutter
+      y: aHeader.height + Style.space(6)
+      width: parent.width - aSection.skin.gutter * 2
+      spacing: Style.space(8)
+    }
+  }
+
+  // A one-line on/off setting with a square switch.
+  component ASetting: Rectangle {
+    id: aSetting
+    property QtObject skin
+    property string label: ""
+    property bool checked: false
+    signal clicked()
+
+    implicitHeight: Style.space(32)
+    color: aSettingMouse.containsMouse ? skin.hover : "transparent"
+
+    Text {
+      anchors.left: parent.left
+      anchors.leftMargin: aSetting.skin.gutter
+      anchors.right: aTrack.left
+      anchors.rightMargin: Style.space(8)
+      anchors.verticalCenter: parent.verticalCenter
+      elide: Text.ElideRight
+      textFormat: Text.PlainText
+      text: aSetting.label
+      color: aSetting.skin.text
+      font.family: aSetting.skin.font
+      font.pixelSize: Style.font.bodySmall
+    }
+    Rectangle {
+      id: aTrack
+      anchors.right: parent.right
+      anchors.rightMargin: aSetting.skin.gutter
+      anchors.verticalCenter: parent.verticalCenter
+      width: Style.space(34)
+      height: Style.space(18)
+      color: aSetting.skin.raised
+
+      Rectangle {
+        width: Style.space(12)
+        height: width
+        x: aSetting.checked ? parent.width - width - Style.space(3) : Style.space(3)
+        anchors.verticalCenter: parent.verticalCenter
+        color: aSetting.checked ? aSetting.skin.accent : aSetting.skin.faint
+        Behavior on x { NumberAnimation { duration: Style.duration(120) } }
+        Behavior on color { ColorAnimation { duration: Style.duration(120) } }
+      }
+    }
+    MouseArea {
+      id: aSettingMouse
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onClicked: aSetting.clicked()
+    }
+  }
 
   KeyboardPanel {
     id: panel
@@ -842,576 +1254,585 @@ Panel {
     open: root.opened
     centerOnBar: true
     focusTarget: keyCatcher
-    contentWidth: panel.fittedContentWidth(Style.space(680))
-    contentHeight: panel.fittedContentHeight(Math.max(timerColumn.implicitHeight, settingsColumn.implicitHeight))
+    contentWidth: panel.fittedContentWidth(Style.space(380))
+    contentHeight: panel.fittedContentHeight(page.implicitHeight)
 
     PanelKeyCatcher {
       id: keyCatcher
       anchors.fill: parent
       blocked: root.typing
       onActivateRequested: root.startOrPause()
-      onCloseRequested: root.close()
+      onCloseRequested: root.view === "settings" ? root.showView("main") : root.close()
       onTabRequested: function(direction) { root.switchPanel(direction) }
 
-      // ---- Left: the timer.
-      Column {
-        id: timerColumn
-        anchors.left: parent.left
-        anchors.top: parent.top
-        width: Math.round(parent.width * 0.48)
-        spacing: Style.space(14)
-
-        PanelSectionHeader {
-          text: root.phase === "idle" ? "READY"
-            : (root.phase === "break" ? "BREAK" : "FOCUS · SESSION " + (root.sessionsDone + 1))
-              + (root.paused ? " · PAUSED" : "")
-          foreground: root.fg
-          fontFamily: root.fontFamily
-        }
-
-        Text {
-          textFormat: Text.PlainText
-          text: root.timeText
-          color: root.phase === "break" ? Commons.Color.accent : root.fg
-          opacity: root.paused ? 0.6 : 1
-          font.family: root.fontFamily
-          // Hero countdown; deliberately outside the Style.font.* scale.
-          font.pixelSize: 64
-          font.bold: true
-        }
-
-        Rectangle {
-          width: parent.width
-          height: Style.space(4)
-          radius: height / 2
-          color: Style.selectedFillFor(root.fg, Commons.Color.accent)
-
-          Rectangle {
-            width: parent.width * root.progress
-            height: parent.height
-            radius: parent.radius
-            color: Commons.Color.accent
-            Behavior on width { NumberAnimation { duration: 250 } }
-          }
-        }
-
-        Row {
-          spacing: Style.space(8)
-
-          Button {
-            iconText: root.running ? "󰏤" : "󰐊"
-            text: root.running ? "Pause" : (root.phase === "idle" ? "Start" : "Resume")
-            foreground: root.fg
-            fontFamily: root.fontFamily
-            bordered: true
-            onClicked: root.startOrPause()
-          }
-          Button {
-            iconText: "󰒭"
-            text: "Skip"
-            enabled: root.phase !== "idle"
-            opacity: enabled ? 1 : 0.4
-            foreground: root.fg
-            fontFamily: root.fontFamily
-            onClicked: root.skip()
-          }
-          Button {
-            iconText: "󰑐"
-            text: "Reset"
-            enabled: root.phase !== "idle"
-            opacity: enabled ? 1 : 0.4
-            foreground: root.fg
-            fontFamily: root.fontFamily
-            onClicked: root.reset()
-          }
-        }
-
-        // ---- TickTick task this session counts towards.
-        Column {
-          width: parent.width
-          spacing: Style.space(8)
-          visible: root.hasToken && root.ticktickLogging
-
-          PanelSeparator { width: parent.width; foreground: root.fg }
-
-          PanelSectionHeader {
-            text: "WORKING ON"
-            foreground: root.fg
-            fontFamily: root.fontFamily
-          }
-
-          Item {
-            width: parent.width
-            height: taskButton.height
-
-            Button {
-              id: taskButton
-              anchors.left: parent.left
-              anchors.right: clearTask.visible ? clearTask.left : parent.right
-              anchors.rightMargin: clearTask.visible ? Style.space(6) : 0
-              leftAlign: true
-              iconText: root.task ? "󰄲" : "󰐕"
-              text: root.task ? root.fit(root.task.title, 34) : "Pick a TickTick task"
-              selected: root.pickerOpen
-              foreground: root.fg
-              fontFamily: root.fontFamily
-              onClicked: root.pickerOpen ? (root.pickerOpen = false) : root.openPicker()
-            }
-
-            PanelActionButton {
-              id: clearTask
-              visible: !!root.task
-              anchors.right: parent.right
-              anchors.verticalCenter: parent.verticalCenter
-              iconText: "󰅖"
-              tooltipText: "No task"
-              foreground: root.fg
-              fontFamily: root.fontFamily
-              onClicked: root.chooseTask(null)
-            }
-          }
-
-          Text {
-            visible: !!root.task && !!root.task.project && !root.pickerOpen
-            textFormat: Text.PlainText
-            text: root.task ? root.task.project : ""
-            color: root.dim
-            leftPadding: Style.space(10)
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
-          }
-
-          Row {
-            visible: !!root.task && !root.pickerOpen
-            spacing: Style.space(8)
-
-            Button {
-              iconText: "󰄬"
-              text: "Done, next task"
-              foreground: root.fg
-              fontFamily: root.fontFamily
-              onClicked: root.switchTask(true)
-            }
-            Button {
-              iconText: "󰒭"
-              text: "Switch task"
-              foreground: root.fg
-              fontFamily: root.fontFamily
-              onClicked: root.switchTask(false)
-            }
-          }
-
-          // Picker: search box plus results; empty search lists the next two weeks.
-          Column {
-            width: parent.width
-            spacing: Style.space(4)
-            visible: root.pickerOpen
-
-            TextField {
-              id: taskSearchField
-              width: parent.width
-              placeholderText: "Search tasks… (empty = due soon)"
-              text: root.taskQuery
-              foreground: root.fg
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.bodySmall
-              onTextEdited: {
-                root.taskQuery = text
-                searchDebounce.restart()
-              }
-              onAccepted: if (root.taskResults.length > 0) root.chooseTask(root.taskResults[0])
-              Keys.onEscapePressed: {
-                root.pickerOpen = false
-                keyCatcher.forceActiveFocus()
-              }
-            }
-
-            Text {
-              visible: root.taskStatus !== ""
-              textFormat: Text.PlainText
-              text: root.taskStatus === "loading" ? "Loading…"
-                : (root.taskStatus === "empty" ? "No matching tasks" : "Couldn't reach TickTick")
-              color: root.dim
-              topPadding: Style.space(4)
-              leftPadding: Style.space(10)
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
-            }
-
-            Repeater {
-              model: root.taskStatus === "" ? root.taskResults.slice(0, 8) : []
-
-              Button {
-                required property var modelData
-                width: parent.width
-                leftAlign: true
-                iconText: "󰄱"
-                text: root.fit(modelData.title + (modelData.project ? "  · " + modelData.project : ""), 38)
-                selected: !!root.task && root.task.id === modelData.id
-                foreground: root.fg
-                fontFamily: root.fontFamily
-                fontSize: Style.font.bodySmall
-                onClicked: root.chooseTask(modelData)
-              }
-            }
-          }
-        }
+      // Whatever doesn't fit on the screen scrolls instead of spilling past it.
+      Flickable {
+        id: scroller
+        anchors.fill: parent
+        clip: true
+        contentWidth: width
+        contentHeight: page.implicitHeight
+        boundsBehavior: Flickable.StopAtBounds
+        interactive: contentHeight > height
+        onContentHeightChanged: returnToBounds()
 
         Column {
-          width: parent.width
-          spacing: Style.space(14)
-          visible: !root.pickerOpen
-
-        PanelSeparator { width: parent.width; foreground: root.fg }
-
-        PanelSectionHeader {
-          text: "FOCUS LENGTH"
-          foreground: root.fg
-          fontFamily: root.fontFamily
-        }
-
-        Row {
-          spacing: Style.space(8)
-
-          ButtonGroup {
-            id: presetGroup
-            property bool customOpen: false
-            anchors.verticalCenter: parent.verticalCenter
-            options: [
-              { value: "25", label: "25" },
-              { value: "30", label: "30" },
-              { value: "50", label: "50" },
-              { value: "custom", label: "Custom" }
-            ]
-            value: presetGroup.customOpen || root.customDuration ? "custom" : String(root.focusMinutes)
-            foreground: root.fg
-            fontFamily: root.fontFamily
-            fontSize: Style.font.bodySmall
-            onChanged: function(v) {
-              if (v === "custom") {
-                presetGroup.customOpen = true
-                customField.forceActiveFocus()
-              } else {
-                presetGroup.customOpen = false
-                root.saveSettings({ focusMinutes: parseInt(v, 10) })
-              }
-            }
-          }
-
-          TextField {
-            id: customField
-            visible: presetGroup.customOpen || root.customDuration
-            anchors.verticalCenter: parent.verticalCenter
-            width: Style.space(64)
-            placeholderText: "min"
-            text: root.customDuration ? String(root.focusMinutes) : ""
-            validator: IntValidator { bottom: 1; top: 600 }
-            foreground: root.fg
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.bodySmall
-            onAccepted: {
-              if (acceptableInput) root.saveSettings({ focusMinutes: parseInt(text, 10) })
-              keyCatcher.forceActiveFocus()
-            }
-            Keys.onEscapePressed: keyCatcher.forceActiveFocus()
-          }
-        }
-
-        Text {
-          visible: root.phase !== "idle"
-          textFormat: Text.PlainText
-          text: "Changes apply from the next session."
-          color: root.dim
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.caption
-        }
-
-        PanelSeparator { width: parent.width; foreground: root.fg }
-
-        PanelSectionHeader {
-          text: "MUSIC"
-          foreground: root.fg
-          fontFamily: root.fontFamily
-        }
-
-        Button {
-          visible: root.musicWanted
-          iconText: "󰑐"
-          text: "Restart music"
-          foreground: root.fg
-          fontFamily: root.fontFamily
-          bordered: true
-          onClicked: root.replayMusic()
-        }
-
-        Column {
-          width: parent.width
+          id: page
+          width: scroller.width
           spacing: Style.space(4)
 
-          Repeater {
-            model: root.channels
+          // A slim title bar, so the countdown stays the first thing seen.
+          Item {
+            width: parent.width
+            height: viewButton.height
 
-            Button {
-              required property var modelData
-              width: parent.width
-              leftAlign: true
-              iconText: root.channelUrl === modelData.url && (root.isOwner ? mpvProc.running : root.musicWanted) ? "󰝚" : "󰎈"
-              text: modelData.name
-              selected: root.channelUrl === modelData.url
-              foreground: root.fg
-              fontFamily: root.fontFamily
-              onClicked: root.saveSettings({ channel: modelData.url })
+            ALabel {
+              anchors.left: parent.left
+              anchors.leftMargin: root.skin.gutter
+              anchors.verticalCenter: parent.verticalCenter
+              skin: root.skin
+              font.pixelSize: Math.round(Style.font.caption * 0.9)
+              text: root.view === "settings" ? "Settings"
+                : root.phase === "idle" ? "Ready"
+                : (root.phase === "break" ? "Break" : "Focus · session " + (root.sessionsDone + 1))
+                  + (root.paused ? " · paused" : "")
+            }
+
+            AButton {
+              id: viewButton
+              anchors.right: parent.right
+              // The glyph, not the button's box, sits on the margin.
+              anchors.rightMargin: root.skin.gutter - Style.space(5)
+              width: iconSize + Style.space(10)
+              height: Style.space(20)
+              iconSize: Style.font.bodySmall
+              skin: root.skin
+              iconText: root.view === "settings" ? "󰁍" : "󰒓"
+              tooltipText: root.view === "settings" ? "Back" : "Settings"
+              onClicked: root.showView(root.view === "settings" ? "main" : "settings")
             }
           }
 
-          Text {
-            textFormat: Text.PlainText
-            text: "AMBIENT"
-            color: root.dim
-            topPadding: Style.space(6)
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
-            font.bold: true
-          }
+          // ---- Main view: the timer, then one section open at a time.
+          Column {
+            width: parent.width
+            spacing: Style.space(6)
+            visible: root.view === "main"
 
-          Repeater {
-            model: root.ambientSounds
-
-            Button {
-              required property var modelData
-              width: parent.width
-              leftAlign: true
-              iconText: modelData.icon
-              text: modelData.name
-              selected: root.channelUrl === modelData.url
-              foreground: root.fg
-              fontFamily: root.fontFamily
-              onClicked: root.saveSettings({ channel: modelData.url })
+            Text {
+              id: countdown
+              anchors.horizontalCenter: parent.horizontalCenter
+              textFormat: Text.PlainText
+              text: root.timeText
+              color: root.phase === "break" ? root.skin.accent : root.skin.text
+              opacity: root.paused ? 0.6 : 1
+              font.family: root.fontFamily
+              // Hero countdown; deliberately outside the Style.font.* scale.
+              font.pixelSize: 56
+              font.bold: true
             }
-          }
 
-          Button {
-            width: parent.width
-            leftAlign: true
-            iconText: "󰝛"
-            text: "No music"
-            selected: root.channelUrl === ""
-            foreground: root.fg
-            fontFamily: root.fontFamily
-            onClicked: root.saveSettings({ channel: "" })
-          }
-        }
-        }
-      }
+            AMeter {
+              visible: root.showMeter && root.channelUrl !== ""
+              x: root.skin.gutter
+              width: parent.width - root.skin.gutter * 2
+              skin: root.skin
+              levels: root.meterLevels
+            }
 
-      // ---- Divider between timer and settings.
-      Rectangle {
-        anchors.left: timerColumn.right
-        anchors.leftMargin: Style.space(18)
-        anchors.top: parent.top
-        anchors.bottom: parent.bottom
-        width: Style.spacing.hairline
-        color: root.fg
-        opacity: 0.12
-      }
+            Rectangle {
+              x: root.skin.gutter
+              width: parent.width - root.skin.gutter * 2
+              height: Style.space(4)
+              color: root.skin.surface
 
-      // ---- Right: settings.
-      Column {
-        id: settingsColumn
-        anchors.right: parent.right
-        anchors.top: parent.top
-        width: parent.width - timerColumn.width - Style.space(37)
-        spacing: Style.space(12)
+              Rectangle {
+                width: parent.width * root.progress
+                height: parent.height
+                color: root.skin.accent
+                Behavior on width { NumberAnimation { duration: 250 } }
+              }
+            }
 
-        PanelSectionHeader {
-          text: "SETTINGS"
-          foreground: root.fg
-          fontFamily: root.fontFamily
-        }
+            Row {
+              id: controls
+              x: root.skin.gutter
+              width: parent.width - root.skin.gutter * 2
+              topPadding: Style.space(4)
+              spacing: Style.space(4)
+              readonly property real cell: (width - spacing * 2) / 3
 
-        NumberField {
-          label: "Break length (minutes)"
-          value: root.breakMinutes
-          from: 1
-          to: 120
-          foreground: root.fg
-          fontFamily: root.fontFamily
-          onModified: function(v) { root.saveSettings({ breakMinutes: v }) }
-        }
+              AButton {
+                width: controls.cell
+                skin: root.skin
+                filled: true
+                iconText: root.running ? "󰏤" : "󰐊"
+                text: root.running ? "Pause" : (root.phase === "idle" ? "Start" : "Resume")
+                onClicked: root.startOrPause()
+              }
+              // Ends this phase early, so it's named after what comes next.
+              AButton {
+                width: controls.cell
+                skin: root.skin
+                filled: true
+                iconText: root.phase === "break" ? "󰔛" : "󰅶"
+                text: root.phase === "break" ? "Focus" : "Break"
+                enabled: root.phase !== "idle"
+                onClicked: root.skip()
+              }
+              AButton {
+                width: controls.cell
+                skin: root.skin
+                filled: true
+                iconText: "󰑐"
+                text: "Reset"
+                enabled: root.phase !== "idle"
+                onClicked: root.reset()
+              }
+            }
 
-        Toggle {
-          width: parent.width
-          label: "Stop music during breaks"
-          description: "Resumes live when focus starts"
-          checked: root.stopMusicOnBreak
-          foreground: root.fg
-          fontFamily: root.fontFamily
-          onClicked: root.saveSettings({ stopMusicOnBreak: !root.stopMusicOnBreak })
-        }
+            Item { width: 1; height: Style.space(2) }
 
-        Toggle {
-          width: parent.width
-          label: "Auto-start next focus"
-          description: "Right after the break"
-          checked: root.autoContinue
-          foreground: root.fg
-          fontFamily: root.fontFamily
-          onClicked: root.saveSettings({ autoContinue: !root.autoContinue })
-        }
-
-        Toggle {
-          width: parent.width
-          label: "Chime when a timer ends"
-          description: "Soft two-note sound"
-          checked: root.chime
-          foreground: root.fg
-          fontFamily: root.fontFamily
-          onClicked: root.saveSettings({ chime: !root.chime })
-        }
-
-        Toggle {
-          visible: root.hasToken
-          width: parent.width
-          label: "Log sessions to TickTick"
-          description: "Pomodoro on the chosen task"
-          checked: root.ticktickLogging
-          foreground: root.fg
-          fontFamily: root.fontFamily
-          onClicked: root.saveSettings({ ticktick: !root.ticktickLogging })
-        }
-
-        Column {
-          width: parent.width
-          spacing: Style.space(6)
-
-          Text {
-            textFormat: Text.PlainText
-            text: "Music volume  " + Math.round(volumeSlider.liveValue) + "%"
-            color: root.fg
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.body
-          }
-
-          PanelSlider {
-            id: volumeSlider
-            bar: root.bar
-            width: parent.width
-            height: Style.space(20)
-            minimum: 0
-            maximum: 100
-            step: 5
-            integer: true
-            value: root.volume
-            onMoved: function(v) { root.applyVolume(Math.round(v)) }
-            onReleased: function(v) { root.saveSettings({ volume: Math.round(v) }) }
-          }
-        }
-
-        PanelSeparator { width: parent.width; foreground: root.fg }
-
-        PanelSectionHeader {
-          text: "CHANNELS"
-          foreground: root.fg
-          fontFamily: root.fontFamily
-        }
-
-        Column {
-          width: parent.width
-          spacing: Style.space(6)
-
-          Repeater {
-            model: root.channels
-
-            Item {
-              required property var modelData
-              required property int index
+            // ---- TickTick task this session counts towards.
+            ASection {
               width: parent.width
-              height: Math.max(channelText.implicitHeight, removeButton.height)
+              visible: root.tasksEnabled
+              skin: root.skin
+              title: "Task"
+              summary: root.task ? root.task.title : "None"
+              expanded: root.openSection === "task"
+              onClicked: root.toggleSection("task")
 
-              Column {
-                id: channelText
-                anchors.left: parent.left
-                anchors.right: removeButton.left
-                anchors.rightMargin: Style.space(8)
-                anchors.verticalCenter: parent.verticalCenter
+              Text {
+                visible: !!root.task && !root.pickerOpen
+                width: parent.width
+                textFormat: Text.PlainText
+                text: root.task ? root.task.title + (root.task.project ? "  · " + root.task.project : "") : ""
+                color: root.skin.muted
+                wrapMode: Text.WordWrap
+                maximumLineCount: 3
+                elide: Text.ElideRight
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+              }
 
-                Text {
-                  width: parent.width
-                  textFormat: Text.PlainText
-                  text: modelData.name
-                  color: root.fg
-                  elide: Text.ElideRight
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.body
+              Row {
+                id: taskActions
+                width: parent.width
+                spacing: Style.space(4)
+                visible: !root.pickerOpen && !!root.task
+                readonly property real cell: (width - spacing * 2) / 3
+
+                AButton {
+                  width: taskActions.cell
+                  skin: root.skin
+                  filled: true
+                  iconText: "󰄬"
+                  text: "Done, next"
+                  onClicked: root.switchTask(true)
                 }
-                Text {
+                AButton {
+                  width: taskActions.cell
+                  skin: root.skin
+                  filled: true
+                  iconText: "󰒭"
+                  text: "Switch"
+                  onClicked: root.switchTask(false)
+                }
+                AButton {
+                  width: taskActions.cell
+                  skin: root.skin
+                  filled: true
+                  iconText: "󰅖"
+                  text: "No task"
+                  onClicked: root.chooseTask(null)
+                }
+              }
+
+              AButton {
+                visible: !root.pickerOpen && !root.task
+                width: parent.width
+                skin: root.skin
+                filled: true
+                iconText: "󰐕"
+                text: "Pick a TickTick task"
+                onClicked: root.openPicker()
+              }
+
+              // Picker: search box plus results; empty search lists the next two weeks.
+              Column {
+                width: parent.width
+                spacing: Style.space(2)
+                visible: root.pickerOpen
+
+                AField {
+                  id: taskSearchField
                   width: parent.width
+                  skin: root.skin
+                  placeholderText: "Search tasks… (empty = due soon)"
+                  text: root.taskQuery
+                  onTextEdited: {
+                    root.taskQuery = text
+                    searchDebounce.restart()
+                  }
+                  onAccepted: if (root.taskResults.length > 0) root.chooseTask(root.taskResults[0])
+                  Keys.onEscapePressed: {
+                    root.pickerOpen = false
+                    keyCatcher.forceActiveFocus()
+                  }
+                }
+
+                Text {
+                  visible: root.taskStatus !== ""
                   textFormat: Text.PlainText
-                  text: modelData.url.replace(/^https?:\/\/(www\.)?/, "")
-                  color: root.dim
-                  elide: Text.ElideMiddle
+                  text: root.taskStatus === "loading" ? "Loading…"
+                    : (root.taskStatus === "empty" ? "No matching tasks" : "Couldn't reach TickTick")
+                  color: root.skin.muted
+                  topPadding: Style.space(4)
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.caption
                 }
+
+                Repeater {
+                  model: root.taskStatus === "" ? root.taskResults.slice(0, 8) : []
+
+                  AButton {
+                    required property var modelData
+                    x: -root.skin.gutter
+                    width: parent.width + root.skin.gutter * 2
+                    skin: root.skin
+                    row: true
+                    iconText: "󰄱"
+                    text: modelData.title + (modelData.project ? "  · " + modelData.project : "")
+                    selected: !!root.task && root.task.id === modelData.id
+                    onClicked: root.chooseTask(modelData)
+                  }
+                }
+              }
+            }
+
+            // ---- Focus and break length.
+            ASection {
+              width: parent.width
+              skin: root.skin
+              title: "Length"
+              summary: root.focusMinutes + " / " + root.breakMinutes + " min"
+              expanded: root.openSection === "length"
+              onClicked: root.toggleSection("length")
+
+              ALabel { skin: root.skin; text: "Focus" }
+
+              ASegments {
+                id: presetRow
+                property bool customOpen: false
+                readonly property bool custom: customOpen || root.customDuration
+                width: parent.width
+                skin: root.skin
+                options: root.presets.map(function(m) { return { value: String(m), label: String(m) } })
+                  .concat([{ value: "custom", label: "Custom" }])
+                value: custom ? "custom" : String(root.focusMinutes)
+                onPicked: function(v) {
+                  customOpen = v === "custom"
+                  if (customOpen) customField.forceActiveFocus()
+                  else root.saveSettings({ focusMinutes: parseInt(v, 10) })
+                }
               }
 
-              PanelActionButton {
-                id: removeButton
-                anchors.right: parent.right
-                anchors.verticalCenter: parent.verticalCenter
-                iconText: "󰆴"
-                tooltipText: "Remove"
-                foreground: root.fg
-                fontFamily: root.fontFamily
-                onClicked: root.removeChannel(index)
+              AField {
+                id: customField
+                visible: presetRow.custom
+                width: parent.width
+                skin: root.skin
+                placeholderText: "Minutes"
+                horizontalAlignment: TextInput.AlignHCenter
+                text: root.customDuration ? String(root.focusMinutes) : ""
+                validator: IntValidator { bottom: 1; top: 600 }
+                onAccepted: {
+                  if (acceptableInput) root.saveSettings({ focusMinutes: parseInt(text, 10) })
+                  keyCatcher.forceActiveFocus()
+                }
+                Keys.onEscapePressed: keyCatcher.forceActiveFocus()
+              }
+
+              ALabel { skin: root.skin; text: "Break (minutes)" }
+
+              Row {
+                id: breakRow
+                width: parent.width
+                spacing: Style.space(4)
+
+                AButton {
+                  width: Style.space(48)
+                  skin: root.skin
+                  filled: true
+                  iconText: "󰍴"
+                  enabled: root.breakMinutes > 1
+                  onClicked: root.saveSettings({ breakMinutes: root.breakMinutes - 1 })
+                }
+                AField {
+                  id: breakField
+                  width: breakRow.width - Style.space(96) - breakRow.spacing * 2
+                  skin: root.skin
+                  horizontalAlignment: TextInput.AlignHCenter
+                  validator: IntValidator { bottom: 1; top: 120 }
+                  onAccepted: {
+                    root.saveSettings({ breakMinutes: parseInt(text, 10) })
+                    keyCatcher.forceActiveFocus()
+                  }
+                  Keys.onEscapePressed: keyCatcher.forceActiveFocus()
+                  // Typing replaces text, so follow the setting only while not typing.
+                  Binding on text {
+                    when: !breakField.activeFocus
+                    value: String(root.breakMinutes)
+                  }
+                }
+                AButton {
+                  width: Style.space(48)
+                  skin: root.skin
+                  filled: true
+                  iconText: "󰐕"
+                  enabled: root.breakMinutes < 120
+                  onClicked: root.saveSettings({ breakMinutes: root.breakMinutes + 1 })
+                }
+              }
+
+              Text {
+                visible: root.phase !== "idle"
+                textFormat: Text.PlainText
+                text: "Changes apply from the next session."
+                color: root.skin.muted
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+              }
+            }
+
+            // ---- Music.
+            ASection {
+              width: parent.width
+              skin: root.skin
+              title: "Music"
+              summary: root.channelUrl === "" ? "No music" : root.channelName(root.channelUrl)
+              expanded: root.openSection === "music"
+              onClicked: root.toggleSection("music")
+
+              Column {
+                width: parent.width
+                spacing: Style.space(2)
+
+                Repeater {
+                  model: root.channels
+
+                  AButton {
+                    required property var modelData
+                    x: -root.skin.gutter
+                    width: parent.width + root.skin.gutter * 2
+                    skin: root.skin
+                    row: true
+                    iconText: "󰎈"
+                    text: modelData.name
+                    selected: root.channelUrl === modelData.url
+                    onClicked: root.saveSettings({ channel: modelData.url })
+                  }
+                }
+              }
+
+              ALabel { skin: root.skin; text: "Ambient" }
+
+              ASegments {
+                width: parent.width
+                skin: root.skin
+                options: [
+                  { value: root.ambientSounds[0].url, label: "Rain" },
+                  { value: root.ambientSounds[1].url, label: "Roof" },
+                  { value: root.ambientSounds[2].url, label: "White" },
+                  { value: root.ambientSounds[3].url, label: "Brown" },
+                  { value: "", label: "Off" }
+                ]
+                value: root.channelUrl
+                onPicked: function(v) { root.saveSettings({ channel: v }) }
+              }
+
+              ALabel { skin: root.skin; text: "Volume  " + Math.round(volumeSlider.liveValue) + "%" }
+
+              PanelSlider {
+                id: volumeSlider
+                bar: root.bar
+                x: -knobSize / 2
+                width: parent.width + knobSize
+                height: Style.space(20)
+                minimum: 0
+                maximum: 100
+                step: 5
+                integer: true
+                value: root.volume
+                trackColor: root.skin.raised
+                fillColor: root.skin.accent
+                knobColor: root.skin.text
+                onMoved: function(v) { root.applyVolume(Math.round(v)) }
+                onReleased: function(v) { root.saveSettings({ volume: Math.round(v) }) }
+              }
+
+              AButton {
+                visible: root.musicWanted
+                width: parent.width
+                skin: root.skin
+                filled: true
+                iconText: "󰑐"
+                text: "Restart music"
+                onClicked: root.replayMusic()
               }
             }
           }
-        }
 
-        TextField {
-          id: nameField
-          width: parent.width
-          placeholderText: "Name (e.g. Jazz radio)"
-          foreground: root.fg
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.bodySmall
-          onAccepted: urlField.forceActiveFocus()
-          Keys.onEscapePressed: keyCatcher.forceActiveFocus()
-        }
+          // ---- Settings view.
+          Column {
+            width: parent.width
+            spacing: Style.space(8)
+            visible: root.view === "settings"
 
-        Row {
-          width: parent.width
-          spacing: Style.space(8)
+            ACard {
+              width: parent.width
+              skin: root.skin
 
-          TextField {
-            id: urlField
-            width: parent.width - addButton.width - parent.spacing
-            anchors.verticalCenter: parent.verticalCenter
-            placeholderText: "YouTube link"
-            foreground: root.fg
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.bodySmall
-            onAccepted: addButton.add()
-            Keys.onEscapePressed: keyCatcher.forceActiveFocus()
-          }
+              Column {
+                x: -root.skin.gutter
+                width: parent.width + root.skin.gutter * 2
 
-          Button {
-            id: addButton
-            anchors.verticalCenter: parent.verticalCenter
-            iconText: "󰐕"
-            text: "Add"
-            foreground: root.fg
-            fontFamily: root.fontFamily
-            bordered: true
-            function add() {
-              if (root.addChannel(nameField.text, urlField.text)) {
-                nameField.text = ""
-                urlField.text = ""
-                keyCatcher.forceActiveFocus()
+                ASetting {
+                  width: parent.width
+                  skin: root.skin
+                  label: "Stop music during breaks"
+                  checked: root.stopMusicOnBreak
+                  onClicked: root.saveSettings({ stopMusicOnBreak: !root.stopMusicOnBreak })
+                }
+                ASetting {
+                  width: parent.width
+                  skin: root.skin
+                  label: "Auto-start next focus"
+                  checked: root.autoContinue
+                  onClicked: root.saveSettings({ autoContinue: !root.autoContinue })
+                }
+                ASetting {
+                  width: parent.width
+                  skin: root.skin
+                  label: "Audio meter"
+                  checked: root.showMeter
+                  onClicked: root.saveSettings({ meter: !root.showMeter })
+                }
+                ASetting {
+                  width: parent.width
+                  skin: root.skin
+                  label: "Chime when a timer ends"
+                  checked: root.chime
+                  onClicked: root.saveSettings({ chime: !root.chime })
+                }
+                ASetting {
+                  visible: root.hasToken
+                  width: parent.width
+                  skin: root.skin
+                  label: "Log sessions to TickTick"
+                  checked: root.ticktickLogging
+                  onClicked: root.saveSettings({ ticktick: !root.ticktickLogging })
+                }
               }
             }
-            onClicked: add()
+
+            ACard {
+              width: parent.width
+              skin: root.skin
+
+              ALabel { skin: root.skin; text: "Channels" }
+
+              Repeater {
+                model: root.channels
+
+                Item {
+                  required property var modelData
+                  required property int index
+                  width: parent.width
+                  height: Math.max(channelText.implicitHeight, removeButton.height)
+
+                  Column {
+                    id: channelText
+                    anchors.left: parent.left
+                    anchors.right: removeButton.left
+                    anchors.rightMargin: Style.space(8)
+                    anchors.verticalCenter: parent.verticalCenter
+
+                    Text {
+                      width: parent.width
+                      textFormat: Text.PlainText
+                      text: modelData.name
+                      color: root.skin.text
+                      elide: Text.ElideRight
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.bodySmall
+                    }
+                    Text {
+                      width: parent.width
+                      textFormat: Text.PlainText
+                      text: modelData.url.replace(/^https?:\/\/(www\.)?/, "")
+                      color: root.skin.muted
+                      elide: Text.ElideMiddle
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.caption
+                    }
+                  }
+
+                  AButton {
+                    id: removeButton
+                    anchors.right: parent.right
+                    anchors.rightMargin: -Style.space(8)
+                    anchors.verticalCenter: parent.verticalCenter
+                    skin: root.skin
+                    iconText: "󰆴"
+                    tooltipText: "Remove"
+                    onClicked: root.removeChannel(index)
+                  }
+                }
+              }
+
+              AField {
+                id: nameField
+                width: parent.width
+                skin: root.skin
+                placeholderText: "Name (e.g. Jazz radio)"
+                onAccepted: urlField.forceActiveFocus()
+                Keys.onEscapePressed: keyCatcher.forceActiveFocus()
+              }
+
+              Row {
+                width: parent.width
+                spacing: Style.space(6)
+
+                AField {
+                  id: urlField
+                  width: parent.width - addButton.width - parent.spacing
+                  anchors.verticalCenter: parent.verticalCenter
+                  skin: root.skin
+                  placeholderText: "YouTube link"
+                  onAccepted: addButton.add()
+                  Keys.onEscapePressed: keyCatcher.forceActiveFocus()
+                }
+
+                AButton {
+                  id: addButton
+                  anchors.verticalCenter: parent.verticalCenter
+                  skin: root.skin
+                  filled: true
+                  iconText: "󰐕"
+                  text: "Add"
+                  function add() {
+                    if (root.addChannel(nameField.text, urlField.text)) {
+                      nameField.text = ""
+                      urlField.text = ""
+                      keyCatcher.forceActiveFocus()
+                    }
+                  }
+                  onClicked: add()
+                }
+              }
+            }
           }
         }
       }

@@ -10,13 +10,18 @@ session to TickTick.
 
 - **Bar countdown**: a timer icon next to the clock that turns into the time
   left while a session runs (a cup during breaks, dimmed while paused).
-- **Weather-style panel**: the countdown, start / pause / skip / reset, and
-  25, 30, 50 or any custom focus length on the left, settings on the right.
+- **Compact panel**: the countdown and start / pause / break / reset stay on
+  top (**Break** ends a focus early, and reads **Focus** during a break); **Task**, **Length** and **Music** are sections that open one at a time
+  and show what's set while closed. Settings are behind the gear, and the panel
+  scrolls if it ever outgrows the screen.
 - **Focus music**:
   - any YouTube link, live stream or video (videos loop), played through
     `mpv` and `yt-dlp` with no browser and no ads;
   - built-in ambient sounds that work offline: rain, rain on a roof, white
     noise and brown noise.
+- **Audio meter**: a Winamp-style spectrum of the music while the panel is
+  open, which you can turn off in the settings. It listens to the plugin's own
+  player only, never the microphone.
 - **Breaks**: configurable break length, optional auto-start of the next
   focus, and music that stops during breaks and reconnects to the live edge
   of the stream when focus resumes.
@@ -30,7 +35,7 @@ session to TickTick.
 ## Requirements
 
 Omarchy with the Quickshell-based `omarchy-shell`, plus `mpv`, `yt-dlp`,
-`jq`, `curl`, `python3` and PipeWire's `pw-play`. All of them ship with
+`jq`, `curl`, `python3` and PipeWire's `pw-play`, `pw-record` and `pw-link`. All of them ship with
 Omarchy or are available in the Arch repositories.
 
 ## Install
@@ -42,7 +47,7 @@ omarchy plugin enable alessandrobelli.pomodoro --section center
 
 Plugins run as unsandboxed code inside the shell, so `omarchy plugin add`
 installs it disabled until you enable it. Read the code first if you like:
-it's two QML files and a small shell script.
+it's two QML files, a small shell script and the meter's Python script.
 
 Update later with `omarchy plugin update alessandrobelli.pomodoro`.
 
@@ -69,10 +74,10 @@ rm -f ~/.config/omarchy/ticktick-token
 | Bar icon, left click | Open or close the panel |
 | Bar icon, right click | Start or pause without opening the panel |
 | Panel, `Space` | Start or pause |
-| Panel, `Esc` | Close |
+| Panel, `Esc` | Back from settings, or close |
 
-Pick the music in the panel's **Music** list. Add your own YouTube links under
-**Channels** in the settings column.
+Pick the music in the panel's **Music** section. Add your own YouTube links
+under **Channels** in the settings (the gear).
 
 Scriptable through the shell's IPC, for example from a Hyprland keybinding:
 
@@ -92,7 +97,7 @@ omarchy-shell alessandrobelli.pomodoro startOrPause   # also: open, toggle, skip
    nano ~/.config/omarchy/ticktick-token
    ```
 
-3. A **Working on** section appears under the timer. Pick a task from what's
+3. A **Task** section appears under the timer. Pick a task from what's
    due in the next two weeks, or search all of them.
 
 When a focus ends, or is skipped after at least a minute, it's sent to TickTick
@@ -104,10 +109,10 @@ deleted task) is dropped with a notification. A focus that ends while the shell
 is closed, or the laptop is asleep, is logged up to its planned end.
 **Reset** abandons a session without logging it.
 
-Finished the task before the timer? **Done, next task** logs the focus so far
+Finished the task before the timer? **Done, next** logs the focus so far
 to it, marks it done in TickTick and opens the picker, while the countdown
 keeps running; the rest of the session counts towards the next task you pick.
-**Switch task** does the same without marking anything done, for when you
+**Switch** does the same without marking anything done, for when you
 move on from a task you haven't finished. Turn logging off
 with **Log sessions to TickTick** in the settings.
 
