@@ -448,6 +448,12 @@ Panel {
       onStreamFinished: {
         if (root.taskReloadPending) return
         var raw = String(text || "").trim()
+        // The helper caps what it prints (30 short tasks); anything far larger is not a task list.
+        if (raw.length > 262144) {
+          root.taskResults = []
+          root.taskStatus = "error"
+          return
+        }
         try {
           var list = JSON.parse(raw)
           root.taskResults = Array.isArray(list) ? list : []
@@ -533,7 +539,23 @@ Panel {
   // and answers IPC, so no stream, log or chime happens twice.
 
   property bool isOwner: false
-  readonly property string runtimeDir: Quickshell.env("XDG_RUNTIME_DIR") || "/tmp"
+  // The lock, the request file and mpv's socket live in a private folder:
+  // inside XDG_RUNTIME_DIR, or under the user's state folder when that isn't
+  // set, never in the shared /tmp. The folder is made 0700 and checked (a real
+  // folder, owned by this user, mode 0700) before anything uses it; if the
+  // check fails, no copy becomes the owner and requests are ignored.
+  readonly property string runtimeBase: Quickshell.env("XDG_RUNTIME_DIR")
+    || (Quickshell.env("HOME") + "/.local/state/omarchy")
+  readonly property string runtimeDir: runtimeBase + "/alessandrobelli-pomodoro"
+  property bool runtimeReady: false
+  readonly property string runtimeSetup: 'd=$1\n'
+    + 'mkdir -p "$(dirname "$d")" && mkdir -p -m 700 "$d" 2>/dev/null\n'
+    + 'if [ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ] && chmod 700 "$d"; then\n'
+    + '  echo ready\n'
+    + '  exec flock -o "$d/owner.lock" sh -c "echo owner; exec cat >/dev/null"\n'
+    + 'fi\n'
+    + 'echo unsafe\n'
+    + 'exit 1\n'
 
   Process {
     id: ownerLock
@@ -541,10 +563,14 @@ Panel {
     stdinEnabled: true
     // Waits for the lock, says so, then holds it until this panel goes away
     // (cat ends when the shell closes its stdin).
-    command: ["flock", "-o", root.runtimeDir + "/alessandrobelli-pomodoro.lock",
-      "sh", "-c", "echo owner; exec cat >/dev/null"]
+    command: ["sh", "-c", root.runtimeSetup, "sh", root.runtimeDir]
     stdout: SplitParser {
-      onRead: function(line) { if (String(line).trim() === "owner") root.isOwner = true }
+      onRead: function(line) {
+        var l = String(line).trim()
+        if (l === "ready") root.runtimeReady = true
+        else if (l === "owner") root.isOwner = true
+        else if (l === "unsafe") console.warn("pomodoro: " + root.runtimeDir + " is not a private folder; staying passive")
+      }
     }
     onExited: {
       root.isOwner = false
@@ -637,6 +663,7 @@ Panel {
   property string lastRequestId: ""
 
   function sendRequest(request) {
+    if (!runtimeReady) return
     request.id = Date.now() + "-" + Math.random().toString(36).slice(2)
     request.at = Date.now()
     lastRequestId = request.id
@@ -661,7 +688,7 @@ Panel {
 
   FileView {
     id: requestFile
-    path: root.runtimeDir + "/alessandrobelli-pomodoro-request.json"
+    path: root.runtimeReady ? root.runtimeDir + "/request.json" : ""
     watchChanges: true
     printErrors: false
     onFileChanged: reload()
@@ -670,7 +697,7 @@ Panel {
 
   // ---- Music: mpv plays the YouTube live stream through yt-dlp.
 
-  readonly property string mpvSocket: root.runtimeDir + "/alessandrobelli-pomodoro-mpv.sock"
+  readonly property string mpvSocket: root.runtimeDir + "/mpv.sock"
   readonly property bool musicWanted: running && channelUrl !== ""
     && (phase === "focus" || (phase === "break" && !stopMusicOnBreak))
   readonly property bool musicShouldPlay: isOwner && musicWanted

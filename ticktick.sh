@@ -20,12 +20,16 @@ umask 077
 API="https://api.ticktick.com/open/v1"
 TOKEN_FILE="$HOME/.config/omarchy/ticktick-token"
 QUEUE="$HOME/.local/state/omarchy/pomodoro-ticktick-queue.jsonl"
+MAX_BYTES=$((4 * 1024 * 1024)) # the biggest TickTick response read; anything larger is refused
 
 [[ -r $TOKEN_FILE ]] || { echo "no-token"; exit 2; }
 token=$(tr -d '[:space:]' <"$TOKEN_FILE")
 [[ $token =~ ^[A-Za-z0-9._-]+$ ]] || { echo "no-token"; exit 2; }
 
-work=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/pomodoro-ticktick.XXXXXX") || { echo "error"; exit 1; }
+# Private scratch folder: XDG_RUNTIME_DIR, or the user's state folder (never the shared /tmp).
+scratch=${XDG_RUNTIME_DIR:-$HOME/.local/state/omarchy}
+mkdir -p "$scratch" || { echo "error"; exit 1; }
+work=$(mktemp -d "$scratch/pomodoro-ticktick.XXXXXX") || { echo "error"; exit 1; }
 trap 'rm -rf "$work"' EXIT
 
 # One line of JSON from the widget; "{}" when there is none.
@@ -36,6 +40,8 @@ if [[ ${1:-} != upcoming ]]; then
 fi
 
 # api METHOD PATH [BODY] -> prints the response body, then the HTTP code on its own last line.
+# The body is read through head, so at most MAX_BYTES+1 bytes are ever kept: a bigger
+# response stops the transfer and fails, instead of filling memory.
 # URL, token and body all go through a curl config file, so the command line
 # only ever shows that file's path.
 api() {
@@ -50,7 +56,17 @@ api() {
       printf 'data-binary = "@%s"\n' "$work/body"
     fi
   } >"$config"
-  curl -sS --max-time 15 -w '\n%{http_code}' -K "$config"
+  : >"$work/headers"
+  curl -sS --max-time 15 --max-filesize "$MAX_BYTES" -D "$work/headers" -K "$config" \
+    | head -c $((MAX_BYTES + 1)) >"$work/response"
+  local rc=${PIPESTATUS[0]} size code
+  size=$(stat -c %s "$work/response")
+  ((size <= MAX_BYTES)) || return 1
+  ((rc == 0)) || return 1
+  code=$(awk '/^HTTP\//{c=$2} END{print c}' "$work/headers")
+  [[ -n $code ]] || return 1
+  cat "$work/response"
+  printf '\n%s' "$code"
 }
 
 # Project names for labelling tasks, saved as {id: name} in a private file.
@@ -70,7 +86,7 @@ slim_tasks() {
   jq -c --slurpfile names "$work/names" \
     '($names[0] // {}) as $names
      | [.[] | select(.status == 0 or .status == null)
-        | {id, projectId, title,
+        | {id, projectId, title: (.title // "" | tostring | .[:300]),
            project: ($names[.projectId // ""] // (if .projectId | tostring | startswith("inbox") then "Inbox" else "" end))}]
      | .[:30]'
 }

@@ -118,8 +118,9 @@ with **Log sessions to TickTick** in the settings.
 
 The token never leaves your machine except to `api.ticktick.com`. It reaches
 `curl` through a config file readable only by you in a private folder under
-`$XDG_RUNTIME_DIR`, deleted when the request is done, never as a command-line
-argument.
+`$XDG_RUNTIME_DIR` (or `~/.local/state/omarchy` when that isn't set, never the
+shared `/tmp`), deleted when the request is done, never as a command-line
+argument. TickTick replies larger than 4 MB are refused rather than read.
 
 ## Where things are stored
 
@@ -127,6 +128,7 @@ argument.
 |---|---|
 | Settings | This widget's entry in `~/.config/omarchy/shell.json` |
 | Timer state | `~/.local/state/omarchy/pomodoro.json` |
+| Owner lock, requests between bars, mpv socket | `$XDG_RUNTIME_DIR/alessandrobelli-pomodoro/` (mode 0700; `~/.local/state/omarchy/alessandrobelli-pomodoro/` without `XDG_RUNTIME_DIR`) |
 | TickTick token | `~/.config/omarchy/ticktick-token` |
 | Unsent TickTick sessions | `~/.local/state/omarchy/pomodoro-ticktick-queue.jsonl` |
 
