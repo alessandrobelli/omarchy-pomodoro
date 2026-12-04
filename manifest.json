@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "alessandrobelli.pomodoro",
   "name": "Pomodoro",
-  "version": "1.4.3",
+  "version": "1.4.4",
   "author": "Alessandro Belli",
   "description": "Pomodoro timer with YouTube live music",
   "kinds": [

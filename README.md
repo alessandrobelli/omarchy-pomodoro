@@ -102,10 +102,14 @@ omarchy-shell alessandrobelli.pomodoro startOrPause   # also: open, toggle, skip
 
 When a focus ends, or is skipped after at least a minute, it's sent to TickTick
 through the official Open API (`POST /open/v1/focus`) with its start and end,
-the time actually focused, the paused time, and the task. If TickTick can't be
-reached, or refuses the token, the session is queued in `~/.local/state/omarchy/`
-and sent with the next one; a session TickTick refuses outright (say, for a
-deleted task) is dropped with a notification. A focus that ends while the shell
+the time actually focused, the paused time, and the task. Each finished session
+is first saved to a queue in `~/.local/state/omarchy/`, then the queue is sent
+oldest first, each session removed as soon as TickTick has it, so a restart or
+a dropped connection loses nothing and sends nothing twice. If TickTick can't be
+reached, or refuses the token, sending stops and the rest goes with the next
+session. A session TickTick refuses outright is tried once more without its task
+(say, a deleted one); if it's refused again it's dropped with a notification,
+and so are older saved sessions refused the same way. A focus that ends while the shell
 is closed, or the laptop is asleep, is logged up to its planned end.
 **Reset** abandons a session without logging it.
 
@@ -126,17 +130,26 @@ account it started under (a short fingerprint of the token, never the token
 itself), kept across restarts. It is only ever sent to, or completed in, that
 same account: after switching tokens, a running session is kept for the old
 account and sent once its token is back, and a task from the old account needs
-picking again. Unsent sessions are capped at the newest 1,000.
+picking again. Unsent sessions are capped at the newest 1,000; ones saved by
+older versions without an account can't be attributed and are discarded.
+`curl` runs with `-q`, so a `~/.curlrc` can't add tracing or proxies to these
+requests.
 
 ## Where things are stored
 
 | What | Where |
 |---|---|
-| Settings | This widget's entry in `~/.config/omarchy/shell.json` |
+| Settings, including the picked task (its title, project and ids) and music links | This widget's entry in `~/.config/omarchy/shell.json`; leave it out if you publish your dotfiles |
 | Timer state | `~/.local/state/omarchy/pomodoro.json` |
 | Owner lock, requests between bars, mpv socket | `$XDG_RUNTIME_DIR/alessandrobelli-pomodoro/` (mode 0700; `~/.local/state/omarchy/alessandrobelli-pomodoro/` without `XDG_RUNTIME_DIR`) |
 | TickTick token | `~/.config/omarchy/ticktick-token` |
-| Unsent TickTick sessions | `~/.local/state/omarchy/pomodoro-ticktick-queue.jsonl` |
+| Unsent TickTick sessions | `~/.local/state/omarchy/pomodoro-ticktick-queue.jsonl` (plus `.lock` and `.send` lock files) |
+| TickTick helper scratch folders (curl config with the token, removed after each request; a leftover from a killed helper is removed on the next run) | `$XDG_RUNTIME_DIR/pomodoro-ticktick.*`, or `~/.local/state/omarchy/pomodoro-ticktick.*` without `XDG_RUNTIME_DIR` |
+
+To remove everything: `omarchy plugin remove alessandrobelli.pomodoro`, then
+delete `~/.local/state/omarchy/pomodoro*`, `~/.local/state/omarchy/alessandrobelli-pomodoro/`
+(if it exists), `~/.config/omarchy/ticktick-token`, and the widget's entry in
+`shell.json`.
 
 ## Notes
 

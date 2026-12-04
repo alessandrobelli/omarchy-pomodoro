@@ -184,8 +184,8 @@ Panel {
     var minutes = next === "break" ? breakMinutes : focusMinutes
     if (next === "focus") {
       focusStartedAt = Date.now()
-      focusAccount = account
       pauseMs = 0
+      bindFocusAccount()
     }
     phase = next
     phaseId = Date.now()
@@ -213,8 +213,8 @@ Panel {
       // A focus that started paused (break ended without auto-start) begins now.
       if (phase === "focus" && focusStartedAt === 0) {
         focusStartedAt = Date.now()
-        focusAccount = account
         pauseMs = 0
+        bindFocusAccount()
       }
       endsAt = Date.now() + remainingMs
       nowMs = Date.now()
@@ -240,29 +240,43 @@ Panel {
 
   readonly property string ticktickScript: Qt.resolvedUrl("ticktick.sh").toString().replace(/^file:\/\//, "")
   property bool hasToken: false
-  // Fingerprint of the current token (from the helper; never the token itself).
   // Each focus session is bound to the account it started under (focusAccount,
   // saved with the timer state), and each picked task to the account it came
   // from, so a token change never sends one account's time or task ids to another.
-  property string account: ""
+  //
+  // The account is never taken from a value kept in memory, which could still be
+  // the previous token's: when a segment starts, the helper is asked for the
+  // fingerprint of the token on disk *after* that moment. Until it answers the
+  // session is "pending" and can't be sent anywhere; the answer only applies to
+  // the segment that asked (a newer start asks again).
   property string focusAccount: ""
+  property real accountFor: 0
+
+  function bindFocusAccount() {
+    focusAccount = "pending"
+    accountFor = focusStartedAt
+    // One already running answers for an older segment; it asks again when it exits.
+    if (!accountProc.running) accountProc.running = true
+  }
 
   Process {
     id: accountProc
+    property real askedFor: 0
     command: [root.ticktickScript, "account"]
+    onStarted: askedFor = root.accountFor
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
         var a = String(text || "").trim()
-        root.account = /^[0-9a-f]{16}$/.test(a) ? a : ""
+        if (accountProc.askedFor !== root.focusStartedAt || root.focusAccount !== "pending") return
+        root.focusAccount = /^[0-9a-f]{16}$/.test(a) ? a : ""
+        root.saveState()
       }
     }
-  }
-
-  function loadAccount() {
-    if (!hasToken) { account = ""; return }
-    accountProc.running = false
-    accountProc.running = true
+    onExited: {
+      if (root.focusAccount === "pending" && askedFor !== root.accountFor)
+        Qt.callLater(function() { accountProc.running = true })
+    }
   }
 
   // TickTick wants "yyyy-MM-dd'T'HH:mm:ssZ", e.g. 2026-10-19T17:00:00+0200.
@@ -316,7 +330,7 @@ Panel {
     if (phase === "idle") saveState()
   }
 
-  onIsOwnerChanged: logExpiredFocus()
+  onIsOwnerChanged: { logExpiredFocus(); adoptPendingAccount() }
   onHasTokenChanged: logExpiredFocus()
 
   property var focusLogs: []
@@ -341,17 +355,28 @@ Panel {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
-        var result = String(text || "").trim()
-        if (result === "other-account")
+        var words = String(text || "").trim().split(" ")
+        var result = words[0]
+        var dropped = 0
+        for (var i = 1; i < words.length; i++) {
+          var m = /^dropped:(\d+)$/.exec(words[i])
+          if (m) dropped = parseInt(m[1])
+        }
+        if (dropped > 0)
+          root.notify("󰀦", "TickTick refused older sessions",
+            dropped + (dropped === 1 ? " saved session was" : " saved sessions were") + " refused for good and dropped.")
+        if (result === "save-failed")
+          root.notify("󰀦", "Session lost", "TickTick couldn't be reached and saving it for later failed (disk full?).")
+        else if (result === "other-account")
           root.notify("󰔟", "Session kept for its account", "It started under another TickTick token and will be sent once that token is back.")
         else if (result === "no-account")
-          root.notify("󰀦", "Session not logged", "It started before a TickTick token was set, so it isn't sent to any account.")
+          root.notify("󰀦", "Session not logged", "It has no TickTick account attached (no token when it started, or its account couldn't be confirmed), so it isn't sent anywhere.")
         else if (result === "queued")
           root.notify("󰔟", "TickTick unreachable", "The session is saved and will be sent with the next one.")
         else if (result === "auth")
           root.notify("󰀦", "TickTick refused the token", "Sessions are kept and sent once ~/.config/omarchy/ticktick-token works again.")
         else if (result === "rejected")
-          root.notify("󰀦", "TickTick rejected the session", "It wasn't logged; the task may have been deleted.")
+          root.notify("󰀦", "TickTick rejected the session", "It was refused even without its task, so it wasn't logged.")
         else if (result !== "ok")
           root.notify("󰀦", "TickTick logging failed", "Check the token in ~/.config/omarchy/ticktick-token.")
       }
@@ -364,8 +389,8 @@ Panel {
     watchChanges: true
     printErrors: false
     onFileChanged: reload()
-    onLoaded: { root.hasToken = text().trim().length > 0; root.loadAccount() }
-    onLoadFailed: { root.hasToken = false; root.loadAccount() }
+    onLoaded: root.hasToken = text().trim().length > 0
+    onLoadFailed: root.hasToken = false
   }
 
   // ---- TickTick task picker.
@@ -426,8 +451,8 @@ Panel {
       var now = Date.now()
       logFocus(now, t)
       focusStartedAt = now
-      focusAccount = account
       pauseMs = 0
+      bindFocusAccount()
       if (!running && pausedAt > 0) pausedAt = now
       saveState()
     }
@@ -586,6 +611,7 @@ Panel {
     || (Quickshell.env("HOME") + "/.local/state/omarchy")
   readonly property string runtimeDir: runtimeBase + "/alessandrobelli-pomodoro"
   property bool runtimeReady: false
+  property bool runtimeUnsafe: false
   readonly property string runtimeSetup: 'd=$1\n'
     + 'mkdir -p "$(dirname "$d")" && mkdir -p -m 700 "$d" 2>/dev/null\n'
     + 'if [ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ] && chmod 700 "$d"; then\n'
@@ -607,12 +633,16 @@ Panel {
         var l = String(line).trim()
         if (l === "ready") root.runtimeReady = true
         else if (l === "owner") root.isOwner = true
-        else if (l === "unsafe") console.warn("pomodoro: " + root.runtimeDir + " is not a private folder; staying passive")
+        else if (l === "unsafe") {
+          // Retrying can't fix it; stay passive until the shell restarts.
+          root.runtimeUnsafe = true
+          console.warn("pomodoro: " + root.runtimeDir + " is not a private folder; staying passive")
+        }
       }
     }
     onExited: {
       root.isOwner = false
-      ownerRetry.restart()
+      if (!root.runtimeUnsafe) ownerRetry.restart()
     }
   }
 
@@ -644,6 +674,22 @@ Panel {
     stateFile.setText(lastStateText)
   }
 
+  // A lookup started on a bar that went away (monitor unplugged) never answers; the
+  // owner asks again, still only for this segment.
+  function adoptPendingAccount() {
+    if (isOwner && focusAccount === "pending" && !accountProc.running) {
+      accountFor = focusStartedAt
+      accountProc.running = true
+    }
+  }
+
+  // A session restored after a restart keeps its account; one whose lookup never
+  // finished has none (it's not sent rather than guessed).
+  function restoredAccount(saved) {
+    var a = String(saved.focusAccount || "")
+    return /^[0-9a-f]{16}$/.test(a) ? a : ""
+  }
+
   function restoreState(raw) {
     var first = !stateRestored
     stateRestored = true
@@ -662,14 +708,21 @@ Panel {
     if (first && saved.running && saved.endsAt <= Date.now()) {
       if (saved.phase === "focus" && saved.focusStartedAt > 0) {
         expiredFocus = { endsAt: saved.endsAt, focusStartedAt: saved.focusStartedAt,
-          focusAccount: String(saved.focusAccount || ""), pauseMs: saved.pauseMs || 0, pausedAt: 0 }
+          focusAccount: restoredAccount(saved), pauseMs: saved.pauseMs || 0, pausedAt: 0 }
         logExpiredFocus()
       }
       return
     }
     phaseId = saved.phaseId || 0
+    // Another copy's pending lookup is still running there; after a restart it isn't.
+    // A late snapshot saying "pending" never replaces an account already confirmed for
+    // the same segment.
+    var incoming = first ? restoredAccount(saved) : String(saved.focusAccount || "")
+    var sameSegment = (saved.focusStartedAt || 0) === focusStartedAt
+    if (!(incoming === "pending" && sameSegment && /^[0-9a-f]{16}$/.test(focusAccount)))
+      focusAccount = incoming
     focusStartedAt = saved.focusStartedAt || 0
-    focusAccount = String(saved.focusAccount || "")
+    adoptPendingAccount()
     pauseMs = saved.pauseMs || 0
     // Older versions could leave a stale pause behind on a running timer.
     pausedAt = saved.running ? 0 : (saved.pausedAt || 0)
@@ -701,6 +754,9 @@ Panel {
   // so a phase is never finished or logged by two copies at once.
 
   property string lastRequestId: ""
+  // What's in the file when this copy starts was meant for the copy before a restart
+  // (a Done-next must not complete a task twice): only later changes are requests.
+  property bool requestPrimed: false
 
   function sendRequest(request) {
     if (!runtimeReady) return
@@ -732,7 +788,14 @@ Panel {
     watchChanges: true
     printErrors: false
     onFileChanged: reload()
-    onLoaded: root.handleRequest(text())
+    onLoaded: {
+      if (root.requestPrimed) root.handleRequest(text())
+      else {
+        root.requestPrimed = true
+        try { root.lastRequestId = String(JSON.parse(text()).id || "") } catch (e) {}
+      }
+    }
+    onLoadFailed: root.requestPrimed = true
   }
 
   // ---- Music: mpv plays the YouTube live stream through yt-dlp.
@@ -768,7 +831,19 @@ Panel {
     + "    pass\n"
     + "os.execvp(sys.argv[2],sys.argv[2:])\n"
 
+  // Only web links (what Add accepts) or the built-in sounds are ever handed to mpv,
+  // whatever shell.json says: no file://, edl:// or lavfi filters from settings.
+  function playableUrl(url) {
+    if (/^https?:\/\/\S+$/i.test(url)) return true
+    for (var i = 0; i < ambientSounds.length; i++) if (ambientSounds[i].url === url) return true
+    return false
+  }
+
   function startMusic() {
+    if (!playableUrl(channelUrl)) {
+      console.warn("pomodoro: ignoring a music entry that isn't an http(s) link or a built-in sound")
+      return
+    }
     musicStopping = false
     playingUrl = channelUrl
     mpvProc.command = [
