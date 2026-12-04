@@ -21,10 +21,15 @@ API="https://api.ticktick.com/open/v1"
 TOKEN_FILE="$HOME/.config/omarchy/ticktick-token"
 QUEUE="$HOME/.local/state/omarchy/pomodoro-ticktick-queue.jsonl"
 MAX_BYTES=$((4 * 1024 * 1024)) # the biggest TickTick response read; anything larger is refused
+MAX_LIST=98304                 # the biggest task list handed to the widget (30 rows of capped fields fit easily)
 
 [[ -r $TOKEN_FILE ]] || { echo "no-token"; exit 2; }
 token=$(tr -d '[:space:]' <"$TOKEN_FILE")
 [[ $token =~ ^[A-Za-z0-9._-]+$ ]] || { echo "no-token"; exit 2; }
+# Which account a queued focus record belongs to: a short fingerprint of the token (not the token).
+# Records are only ever replayed with the token that queued them, so switching TickTick
+# accounts can't send one account's focus history to another.
+acct=$(printf '%s' "$token" | sha256sum | cut -c1-16)
 
 # Private scratch folder: XDG_RUNTIME_DIR, or the user's state folder (never the shared /tmp).
 scratch=${XDG_RUNTIME_DIR:-$HOME/.local/state/omarchy}
@@ -69,26 +74,34 @@ api() {
   printf '\n%s' "$code"
 }
 
-# Project names for labelling tasks, saved as {id: name} in a private file.
+# Project names for labelling tasks, saved as {id: name} in a private file, each name capped.
 save_projects() {
   local out
   out=$(api GET /project) || { echo '{}' >"$work/names"; return; }
   if [[ ${out##*$'\n'} == 200 ]]; then
-    sed '$d' <<<"$out" | jq -c 'map({(.id): .name}) | add // {}' >"$work/names" || echo '{}' >"$work/names"
+    sed '$d' <<<"$out" | jq -c 'map({(.id // "" | tostring): (.name // "" | tostring | .[:100])}) | add // {}' >"$work/names" \
+      || echo '{}' >"$work/names"
   else
     echo '{}' >"$work/names"
   fi
 }
 
-# Turn a task array (stdin) into the slim shape the widget reads.
+# Turn a task array (stdin) into the slim shape the widget reads: at most 30 rows, every
+# field capped, and the whole result checked against MAX_LIST before anything is printed,
+# so the widget never has to hold more than that.
 slim_tasks() {
   save_projects
   jq -c --slurpfile names "$work/names" \
     '($names[0] // {}) as $names
-     | [.[] | select(.status == 0 or .status == null)
-        | {id, projectId, title: (.title // "" | tostring | .[:300]),
-           project: ($names[.projectId // ""] // (if .projectId | tostring | startswith("inbox") then "Inbox" else "" end))}]
-     | .[:30]'
+     | [.[] | select(.status == 0 or .status == null)] | .[:30]
+     | map((.projectId // "" | tostring) as $p
+        | {id: (.id // "" | tostring | .[:64]),
+           projectId: ($p | .[:64]),
+           title: (.title // "" | tostring | .[:300]),
+           project: (($names[$p] // (if $p | startswith("inbox") then "Inbox" else "" end)) | .[:100])})' \
+    >"$work/tasks" || { echo "error"; return 1; }
+  (($(stat -c %s "$work/tasks") <= MAX_LIST)) || { echo "error"; return 1; }
+  cat "$work/tasks"
 }
 
 # post_focus RECORD -> 0 sent, 1 worth retrying (network, 5xx, rate limit),
@@ -106,16 +119,23 @@ post_focus() {
   esac
 }
 
-# Sends what's queued. Sets token_refused and stops at the first 401/403,
-# keeping the rest; drops records TickTick refuses for good.
+# One queue line: {"acct": fingerprint, "record": focus record}.
+queue_line() { jq -cn --arg a "$acct" --argjson r "$1" '{acct: $a, record: $r}'; }
+
+# Sends what's queued for the current account. Records queued with another token
+# (or by an older version, with no account) stay in the queue unsent. Sets
+# token_refused and stops at the first 401/403, keeping the rest; drops records
+# TickTick refuses for good.
 token_refused=0
 flush_queue() {
   [[ -s $QUEUE ]] || return 0
-  local remaining=() line status
+  local remaining=() line status owner record
   while IFS= read -r line; do
     [[ -n $line ]] || continue
-    if ((token_refused)); then remaining+=("$line"); continue; fi
-    post_focus "$line"
+    owner=$(jq -r 'if type == "object" and (.acct | type) == "string" then .acct else "" end' <<<"$line" 2>/dev/null)
+    if [[ $owner != "$acct" ]] || ((token_refused)); then remaining+=("$line"); continue; fi
+    record=$(jq -c '.record' <<<"$line")
+    post_focus "$record"
     status=$?
     case $status in
     1) remaining+=("$line") ;;
@@ -135,14 +155,14 @@ search)
   body=$(jq -c '{keywords: (.keywords // "" | tostring), status: [0]}' <<<"$request")
   out=$(api POST /task/search "$body") || { echo "error"; exit 1; }
   [[ ${out##*$'\n'} == 200 ]] || { echo "error"; exit 1; }
-  sed '$d' <<<"$out" | slim_tasks
+  sed '$d' <<<"$out" | slim_tasks || exit 1
   ;;
 upcoming)
   body=$(jq -cn --arg s "$(date +%Y-%m-%dT00:00:00%z)" --arg e "$(date -d '+13 days' +%Y-%m-%dT23:59:59%z)" \
     '{startDate: $s, endDate: $e}')
   out=$(api POST /task/undone "$body") || { echo "error"; exit 1; }
   [[ ${out##*$'\n'} == 200 ]] || { echo "error"; exit 1; }
-  sed '$d' <<<"$out" | slim_tasks
+  sed '$d' <<<"$out" | slim_tasks || exit 1
   ;;
 focus)
   record=$(jq -c . <<<"$request")
@@ -154,7 +174,7 @@ focus)
   flock 9
   flush_queue
   if ((token_refused)); then
-    printf '%s\n' "$record" >>"$QUEUE"
+    queue_line "$record" >>"$QUEUE"
     echo "auth"
     exit 1
   fi
@@ -162,8 +182,8 @@ focus)
   case $? in
   0) echo "ok" ;;
   2) echo "rejected"; exit 1 ;;
-  3) printf '%s\n' "$record" >>"$QUEUE"; echo "auth"; exit 1 ;;
-  *) printf '%s\n' "$record" >>"$QUEUE"; echo "queued" ;;
+  3) queue_line "$record" >>"$QUEUE"; echo "auth"; exit 1 ;;
+  *) queue_line "$record" >>"$QUEUE"; echo "queued" ;;
   esac
   ;;
 complete)

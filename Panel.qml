@@ -448,8 +448,8 @@ Panel {
       onStreamFinished: {
         if (root.taskReloadPending) return
         var raw = String(text || "").trim()
-        // The helper caps what it prints (30 short tasks); anything far larger is not a task list.
-        if (raw.length > 262144) {
+        // The helper caps every field and the whole list (96 KB) before printing it.
+        if (raw.length > 98304) {
           root.taskResults = []
           root.taskStatus = "error"
           return
