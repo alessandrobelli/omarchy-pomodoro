@@ -5,11 +5,15 @@
 # (search text, task and list ids, focus records) shows up in the process
 # list. The command name is the only argument:
 #
-#   ticktick.sh search     {"keywords": "..."}             matching undone tasks as [{id, projectId, title, project}]
+#   ticktick.sh account    (no input)                      the current account's fingerprint (see acct below)
+#   ticktick.sh search     {"keywords": "..."}             matching undone tasks as [{id, projectId, title, project, acct}]
 #   ticktick.sh upcoming   (no input)                      undone tasks due in the next two weeks, same shape
-#   ticktick.sh focus      {focus record}                  log a focus record: ok, queued (retried with the next
-#                                                          one), auth (token refused, kept) or rejected (dropped)
-#   ticktick.sh complete   {"projectId": .., "taskId": ..} mark a task done
+#   ticktick.sh focus      {"acct": .., "record": {..}}    log a focus record for the account its session started
+#                                                          under: ok, queued (retried with the next one, or kept for
+#                                                          its own account), auth (token refused, kept), rejected
+#                                                          (dropped) or no-account (session has no account, dropped)
+#   ticktick.sh complete   {"projectId": .., "taskId": .., "acct": ..}
+#                                                          mark a task done; other-account if it isn't this account's
 #
 # The token, request bodies and list names likewise reach curl and jq through
 # owner-only files in a private temporary directory, never through argv.
@@ -26,10 +30,17 @@ MAX_LIST=98304                 # the biggest task list handed to the widget (30 
 [[ -r $TOKEN_FILE ]] || { echo "no-token"; exit 2; }
 token=$(tr -d '[:space:]' <"$TOKEN_FILE")
 [[ $token =~ ^[A-Za-z0-9._-]+$ ]] || { echo "no-token"; exit 2; }
-# Which account a queued focus record belongs to: a short fingerprint of the token (not the token).
-# Records are only ever replayed with the token that queued them, so switching TickTick
-# accounts can't send one account's focus history to another.
+# Which account a session, task or queued record belongs to: a short fingerprint of the token
+# (not the token). The widget binds each focus session and picked task to it, and records are
+# only ever sent with the token they belong to, so switching TickTick accounts can't send one
+# account's focus history or task ids to another.
 acct=$(printf '%s' "$token" | sha256sum | cut -c1-16)
+export ACCT=$acct   # handed to jq through the environment, never as an argument
+
+if [[ ${1:-} == account ]]; then
+  echo "$acct"
+  exit 0
+fi
 
 # Private scratch folder: XDG_RUNTIME_DIR, or the user's state folder (never the shared /tmp).
 scratch=${XDG_RUNTIME_DIR:-$HOME/.local/state/omarchy}
@@ -98,7 +109,8 @@ slim_tasks() {
         | {id: (.id // "" | tostring | .[:64]),
            projectId: ($p | .[:64]),
            title: (.title // "" | tostring | .[:300]),
-           project: (($names[$p] // (if $p | startswith("inbox") then "Inbox" else "" end)) | .[:100])})' \
+           project: (($names[$p] // (if $p | startswith("inbox") then "Inbox" else "" end)) | .[:100]),
+           acct: $ENV.ACCT})' \
     >"$work/tasks" || { echo "error"; return 1; }
   (($(stat -c %s "$work/tasks") <= MAX_LIST)) || { echo "error"; return 1; }
   cat "$work/tasks"
@@ -119,8 +131,19 @@ post_focus() {
   esac
 }
 
-# One queue line: {"acct": fingerprint, "record": focus record}.
-queue_line() { jq -cn --arg a "$acct" --argjson r "$1" '{acct: $a, record: $r}'; }
+# One queue line: {"acct": fingerprint, "record": focus record}. The record goes to jq on stdin
+# and the account through the environment, so neither shows up in the process list.
+queue_line() { ACCT=$2 jq -c '{acct: $ENV.ACCT, record: .}' <<<"$1"; }
+
+# queue RECORD ACCOUNT: append it, keeping only the newest QUEUE_MAX lines, so records
+# waiting for an account that never comes back can't grow the file without end.
+QUEUE_MAX=1000
+queue() {
+  queue_line "$1" "$2" >>"$QUEUE"
+  if (($(wc -l <"$QUEUE") > QUEUE_MAX)); then
+    tail -n "$QUEUE_MAX" "$QUEUE" >"$QUEUE.tmp" && mv -f "$QUEUE.tmp" "$QUEUE"
+  fi
+}
 
 # Sends what's queued for the current account. Records queued with another token
 # (or by an older version, with no account) stay in the queue unsent. Sets
@@ -165,16 +188,26 @@ upcoming)
   sed '$d' <<<"$out" | slim_tasks || exit 1
   ;;
 focus)
-  record=$(jq -c . <<<"$request")
+  owner=$(jq -r 'if (.acct | type) == "string" then .acct else "" end' <<<"$request")
+  record=$(jq -c 'if (.record | type) == "object" then .record else {} end' <<<"$request")
   [[ $record != "{}" ]] || { echo "bad-record"; exit 1; }
+  # A session with no account (started before the token was set, or by an older
+  # version) is never sent: there is no way to tell whose time it is.
+  [[ $owner =~ ^[0-9a-f]{16}$ ]] || { echo "no-account"; exit 1; }
   mkdir -p "$(dirname "$QUEUE")"
   # One sender at a time: two at once would post the same queued records
   # twice, or rewrite the queue over a line the other just added.
   exec 9>>"$QUEUE.lock"
   flock 9
+  # Started under another token: kept for that account, sent only once it's back.
+  if [[ $owner != "$acct" ]]; then
+    queue "$record" "$owner"
+    echo "other-account"
+    exit 1
+  fi
   flush_queue
   if ((token_refused)); then
-    queue_line "$record" >>"$QUEUE"
+    queue "$record" "$acct"
     echo "auth"
     exit 1
   fi
@@ -182,14 +215,17 @@ focus)
   case $? in
   0) echo "ok" ;;
   2) echo "rejected"; exit 1 ;;
-  3) queue_line "$record" >>"$QUEUE"; echo "auth"; exit 1 ;;
-  *) queue_line "$record" >>"$QUEUE"; echo "queued" ;;
+  3) queue "$record" "$acct"; echo "auth"; exit 1 ;;
+  *) queue "$record" "$acct"; echo "queued" ;;
   esac
   ;;
 complete)
   project=$(jq -r '.projectId // ""' <<<"$request")
   task=$(jq -r '.taskId // ""' <<<"$request")
+  owner=$(jq -r 'if (.acct | type) == "string" then .acct else "" end' <<<"$request")
   [[ $project =~ ^[A-Za-z0-9]+$ && $task =~ ^[A-Za-z0-9]+$ ]] || { echo "bad-id"; exit 1; }
+  # A task picked under another token (or by an older version) belongs to another account.
+  [[ $owner == "$acct" ]] || { echo "other-account"; exit 1; }
   out=$(api POST "/project/$project/task/$task/complete") || { echo "error"; exit 1; }
   [[ ${out##*$'\n'} =~ ^20[01]$ ]] || { echo "error"; exit 1; }
   echo "ok"

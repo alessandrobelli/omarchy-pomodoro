@@ -128,7 +128,7 @@ Panel {
   readonly property bool autoContinue: pref("autoContinue", true) === true
   readonly property bool chime: pref("chime", true) === true
   readonly property bool ticktickLogging: pref("ticktick", true) === true
-  // { id, projectId, title, project } or null.
+  // { id, projectId, title, project, acct } or null; acct is the account it was picked under.
   readonly property var task: pref("task", null)
   readonly property bool showMeter: pref("meter", true) === true
   readonly property int volume: clampInt(pref("volume", 60), 0, 100, 60)
@@ -184,6 +184,7 @@ Panel {
     var minutes = next === "break" ? breakMinutes : focusMinutes
     if (next === "focus") {
       focusStartedAt = Date.now()
+      focusAccount = account
       pauseMs = 0
     }
     phase = next
@@ -212,6 +213,7 @@ Panel {
       // A focus that started paused (break ended without auto-start) begins now.
       if (phase === "focus" && focusStartedAt === 0) {
         focusStartedAt = Date.now()
+        focusAccount = account
         pauseMs = 0
       }
       endsAt = Date.now() + remainingMs
@@ -228,6 +230,7 @@ Panel {
     remainingMs = 0
     sessionsDone = 0
     focusStartedAt = 0
+    focusAccount = ""
     pauseMs = 0
     pausedAt = 0
     saveState()
@@ -237,6 +240,30 @@ Panel {
 
   readonly property string ticktickScript: Qt.resolvedUrl("ticktick.sh").toString().replace(/^file:\/\//, "")
   property bool hasToken: false
+  // Fingerprint of the current token (from the helper; never the token itself).
+  // Each focus session is bound to the account it started under (focusAccount,
+  // saved with the timer state), and each picked task to the account it came
+  // from, so a token change never sends one account's time or task ids to another.
+  property string account: ""
+  property string focusAccount: ""
+
+  Process {
+    id: accountProc
+    command: [root.ticktickScript, "account"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        var a = String(text || "").trim()
+        root.account = /^[0-9a-f]{16}$/.test(a) ? a : ""
+      }
+    }
+  }
+
+  function loadAccount() {
+    if (!hasToken) { account = ""; return }
+    accountProc.running = false
+    accountProc.running = true
+  }
 
   // TickTick wants "yyyy-MM-dd'T'HH:mm:ssZ", e.g. 2026-10-19T17:00:00+0200.
   function ticktickTime(ms) {
@@ -256,6 +283,7 @@ Panel {
     if (!ticktickLogging || !hasToken) return
     if (t === undefined) t = task
     s = s || root
+    var acct = s.focusAccount || ""
     var paused = s.pauseMs + (s.pausedAt > 0 ? endMs - s.pausedAt : 0)
     // Sessions from before logging existed have no start; work it back from the clock.
     var start = s.focusStartedAt > 0 ? s.focusStartedAt : endMs - (phaseTotalMs - leftMs) - paused
@@ -269,8 +297,9 @@ Panel {
       duration: Math.round(activeMs / 1000),
       pauseDuration: Math.round(paused / 1000)
     }
-    if (t && t.id) record.taskId = t.id
-    focusLogs.push(JSON.stringify(record))
+    // A task from another account isn't attached: its id means nothing there.
+    if (t && t.id && t.acct && t.acct === acct) record.taskId = t.id
+    focusLogs.push(JSON.stringify({ acct: acct, record: record }))
     sendNextFocusLog()
   }
 
@@ -313,7 +342,11 @@ Panel {
       waitForEnd: true
       onStreamFinished: {
         var result = String(text || "").trim()
-        if (result === "queued")
+        if (result === "other-account")
+          root.notify("󰔟", "Session kept for its account", "It started under another TickTick token and will be sent once that token is back.")
+        else if (result === "no-account")
+          root.notify("󰀦", "Session not logged", "It started before a TickTick token was set, so it isn't sent to any account.")
+        else if (result === "queued")
           root.notify("󰔟", "TickTick unreachable", "The session is saved and will be sent with the next one.")
         else if (result === "auth")
           root.notify("󰀦", "TickTick refused the token", "Sessions are kept and sent once ~/.config/omarchy/ticktick-token works again.")
@@ -331,8 +364,8 @@ Panel {
     watchChanges: true
     printErrors: false
     onFileChanged: reload()
-    onLoaded: root.hasToken = text().trim().length > 0
-    onLoadFailed: root.hasToken = false
+    onLoaded: { root.hasToken = text().trim().length > 0; root.loadAccount() }
+    onLoadFailed: { root.hasToken = false; root.loadAccount() }
   }
 
   // ---- TickTick task picker.
@@ -371,7 +404,7 @@ Panel {
   }
 
   function chooseTask(t) {
-    saveSettings({ task: t ? { id: t.id, projectId: t.projectId, title: t.title, project: t.project || "" } : null })
+    saveSettings({ task: t ? { id: t.id, projectId: t.projectId, title: t.title, project: t.project || "", acct: t.acct || "" } : null })
     pickerOpen = false
     keyCatcher.forceActiveFocus()
   }
@@ -393,12 +426,13 @@ Panel {
       var now = Date.now()
       logFocus(now, t)
       focusStartedAt = now
+      focusAccount = account
       pauseMs = 0
       if (!running && pausedAt > 0) pausedAt = now
       saveState()
     }
     if (complete) {
-      completions.push(JSON.stringify({ projectId: t.projectId, taskId: t.id }))
+      completions.push(JSON.stringify({ projectId: t.projectId, taskId: t.id, acct: t.acct || "" }))
       sendNextCompletion()
     }
   }
@@ -426,8 +460,11 @@ Panel {
       waitForEnd: true
       onStreamFinished: {
         // Notifications are sent with command-line arguments, so they name no task.
-        if (String(text || "").trim() === "ok")
+        var result = String(text || "").trim()
+        if (result === "ok")
           root.notify("󰄬", "Task done", "Marked done in TickTick.")
+        else if (result === "other-account")
+          root.notify("󰀦", "Task not completed", "It was picked under another TickTick token; pick it again.")
         else
           root.notify("󰀦", "Couldn't complete task", "Mark it done in TickTick instead.")
       }
@@ -502,6 +539,7 @@ Panel {
         running = false
         remainingMs = focusMinutes * 60000
         focusStartedAt = 0
+        focusAccount = ""
         pauseMs = 0
         pausedAt = 0
         saveState()
@@ -599,6 +637,7 @@ Panel {
       remainingMs: remainingMs,
       sessionsDone: sessionsDone,
       focusStartedAt: focusStartedAt,
+      focusAccount: focusAccount,
       pauseMs: pauseMs,
       pausedAt: pausedAt
     }) + "\n"
@@ -623,13 +662,14 @@ Panel {
     if (first && saved.running && saved.endsAt <= Date.now()) {
       if (saved.phase === "focus" && saved.focusStartedAt > 0) {
         expiredFocus = { endsAt: saved.endsAt, focusStartedAt: saved.focusStartedAt,
-          pauseMs: saved.pauseMs || 0, pausedAt: 0 }
+          focusAccount: String(saved.focusAccount || ""), pauseMs: saved.pauseMs || 0, pausedAt: 0 }
         logExpiredFocus()
       }
       return
     }
     phaseId = saved.phaseId || 0
     focusStartedAt = saved.focusStartedAt || 0
+    focusAccount = String(saved.focusAccount || "")
     pauseMs = saved.pauseMs || 0
     // Older versions could leave a stale pause behind on a running timer.
     pausedAt = saved.running ? 0 : (saved.pausedAt || 0)

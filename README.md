@@ -121,10 +121,12 @@ The token never leaves your machine except to `api.ticktick.com`. It reaches
 `$XDG_RUNTIME_DIR` (or `~/.local/state/omarchy` when that isn't set, never the
 shared `/tmp`), deleted when the request is done, never as a command-line
 argument. TickTick replies larger than 4 MB are refused rather than read.
-Sessions that couldn't be sent are queued together with a short fingerprint of
-the token that made them (not the token itself), and are only ever sent with
-that same token: switching TickTick accounts never sends one account's history
-to another.
+Every focus session, picked task and unsent session is tied to the TickTick
+account it started under (a short fingerprint of the token, never the token
+itself), kept across restarts. It is only ever sent to, or completed in, that
+same account: after switching tokens, a running session is kept for the old
+account and sent once its token is back, and a task from the old account needs
+picking again. Unsent sessions are capped at the newest 1,000.
 
 ## Where things are stored
 
