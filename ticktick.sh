@@ -305,10 +305,14 @@ forget_record() {
 # Times in TickTick's and the widget's formats ("2026-12-05T10:33:18+0100",
 # "2026-11-30T09:50:24.000+0000") as epoch seconds.
 JQ_EPOCH='def epoch: capture("^(?<d>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(\\.[0-9]+)?(?<sg>[+-])(?<h>[0-9]{2}):?(?<m>[0-9]{2})$")
-  | (.d + "Z" | fromdateiso8601) - ((.sg + "1" | tonumber) * ((.h | tonumber) * 3600 + (.m | tonumber) * 60));'
+  | (.d + "Z" | fromdateiso8601) - ((.sg + "1" | tonumber) * ((.h | tonumber) * 3600 + (.m | tonumber) * 60));
+# strict: the same, but a time in any other format is an error instead of nothing.
+def strict: [epoch] | if length == 1 then .[0] else error("not a time") end;'
 
 # already_logged RECORD -> 0 TickTick already has a focus with this start and end, 1 it
-# doesn't, 2 couldn't tell (then nothing is sent).
+# doesn't, 2 couldn't tell (then nothing is sent). "It doesn't" needs a well-formed answer:
+# a JSON list in which every entry is an object with a readable start and end time.
+# Anything else (another shape, an entry without valid times, an empty body) is "couldn't tell".
 already_logged() {
   local q out code
   q=$(jq -r "$JQ_EPOCH"' "from=\(.startTime | epoch - 60 | strftime("%Y-%m-%dT%H:%M:%S%%2B0000"))&to=\(.endTime | epoch + 60 | strftime("%Y-%m-%dT%H:%M:%S%%2B0000"))&type=0"' <<<"$1" 2>/dev/null) \
@@ -317,9 +321,11 @@ already_logged() {
   code=${out##*$'\n'}
   [[ $code == 200 ]] || return 2
   sed '$d' <<<"$out" | R="$1" jq -e "$JQ_EPOCH"' ($ENV.R | fromjson) as $r
-      | ($r.startTime | epoch) as $s | ($r.endTime | epoch) as $e
-      | any(.[]?; ((.startTime // "" | try epoch catch -1) - $s | fabs) <= 1
-                  and ((.endTime // "" | try epoch catch -1) - $e | fabs) <= 1)' >/dev/null
+      | ($r.startTime | strict) as $s | ($r.endTime | strict) as $e
+      | if type != "array" then error("not a list") else . end
+      | map(if type == "object" and (.startTime | type) == "string" and (.endTime | type) == "string"
+            then [(.startTime | strict), (.endTime | strict)] else error("not a focus record") end)
+      | any(.[]; (.[0] - $s | fabs) <= 1 and (.[1] - $e | fabs) <= 1)' >/dev/null 2>&1
   case $? in 0) return 0 ;; 1) return 1 ;; *) return 2 ;; esac
 }
 
