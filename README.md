@@ -98,6 +98,10 @@ omarchy-shell alessandrobelli.pomodoro startOrPause   # also: open, toggle, skip
    nano ~/.config/omarchy/ticktick-token
    ```
 
+   The widget only uses the token if the file is a regular file of yours (a
+   link to one is fine), closed to group and others (mode 600 or 400) and at
+   most 4 KB. Anything else counts as no token.
+
 3. A **Task** section appears under the timer. Pick a task from what's
    due in the next two weeks, or search all of them.
 

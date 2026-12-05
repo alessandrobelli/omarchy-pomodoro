@@ -5,6 +5,7 @@
 # (search text, task and list ids, focus records) shows up in the process
 # list. The command name is the only argument:
 #
+#   ticktick.sh present    (no input)                      "yes" or "no": is there a usable token file
 #   ticktick.sh account    (no input)                      "<fingerprint> <ms>": the current account (see acct below)
 #                                                          and when the token file last changed (its ctime, ms)
 #   ticktick.sh search     {"keywords": "..."}             matching undone tasks as [{id, projectId, title, project, acct}]
@@ -43,12 +44,40 @@ MAX_LIST=98304                 # the biggest task list handed to the widget (30 
 # changes only the link's), taken before and after reading it: a token swapped while it's
 # being read isn't trusted.
 token_stamp() { stat -c '%d:%i:%.3Z' "$TOKEN_FILE" 2>/dev/null && stat -Lc '%d:%i:%.3Z' "$TOKEN_FILE" 2>/dev/null; }
+
+# read_plain PATH MAX [MASK]: prints a file's content, but only if it is a regular file
+# (or a link to one) that belongs to this user, holds at most MAX bytes and has none of
+# the MASK permission bits set. The checks are made on the open file itself, so it can't
+# be swapped in between, at most MAX bytes are read whatever it turns out to be, and the
+# whole read is timed, so a pipe or a device in its place can't stall the helper.
+read_plain() {
+  timeout 5 bash -c '
+    [[ -f $1 && -O $1 ]] || exit 1
+    exec 3<"$1" || exit 1
+    read -r mode owner size < <(stat -Lc "%f %u %s" /proc/self/fd/3) || exit 1
+    (((0x$mode & 0170000) == 0100000 && owner == EUID && size <= $2 && (0x$mode & $3) == 0)) || exit 1
+    head -c "$2" <&3' _ "$1" "$2" "${3:-0}" 2>/dev/null
+}
+
+# plain_or_absent PATH MAX: a file this helper is about to open is either not there yet or
+# a regular file (not a link) of this user's, at most MAX bytes.
+plain_or_absent() {
+  local size
+  [[ -e $1 || -L $1 ]] || return 0
+  [[ -f $1 && ! -L $1 && -O $1 ]] || return 1
+  size=$(stat -c %s "$1" 2>/dev/null) && [[ -n $size ]] && ((size <= $2))
+}
+
+# The token file has to be private, as the README asks: a regular file of this user's,
+# closed to group and others (mode 600 or 400), and small. Anything else is "no token".
 token="" acct="" stamp=""
-if [[ -r $TOKEN_FILE ]]; then
-  stamp=$(token_stamp)
-  token=$(tr -d '[:space:]' <"$TOKEN_FILE")
+stamp=$(token_stamp) || stamp=""
+token=$(read_plain "$TOKEN_FILE" 4096 077 | tr -d '[:space:]') || token=""
+[[ $token =~ ^[A-Za-z0-9._-]{1,1024}$ ]] || token=""
+if [[ ${1:-} == present ]]; then
+  [[ -n $token ]] && echo "yes" || echo "no"
+  exit 0
 fi
-[[ $token =~ ^[A-Za-z0-9._-]+$ ]] || token=""
 # A finished session is saved even without a usable token (say, while the file is being
 # rewritten); everything else needs one.
 [[ -n $token || ${1:-} == focus ]] || { echo "no-token"; exit 2; }
@@ -92,11 +121,19 @@ exec 7>"$work/.alive" && flock -n 7 || { echo "error"; exit 1; }
 # Bash backs big here-strings with temporary files; keep those in the private folder too.
 export TMPDIR=$work
 
+# Every JSON text read here (a request, a TickTick response) has to be exactly one JSON
+# value: jq would otherwise run its filter once per value and report on the last one, so
+# a response made of several values, or with something after the first, could pass for a
+# well-formed one. Used with jq -s.
+ONE_JSON='if length == 1 then .[0] else error("not exactly one JSON value") end'
+
 # One line of JSON from the widget; "{}" when there is none.
 request="{}"
 if [[ ${1:-} != upcoming ]]; then
-  IFS= read -r -t 5 request || true
-  jq -e 'type == "object"' >/dev/null 2>&1 <<<"$request" || request="{}"
+  # At most 64 KB of it, and exactly one JSON object (ONE_JSON below).
+  IFS= read -r -t 5 -n 65536 request || true
+  request=$(jq -cs "$ONE_JSON"' | if type == "object" then . else error("not an object") end' 2>/dev/null <<<"$request") \
+    && [[ -n $request ]] || request="{}"
 fi
 
 # api METHOD PATH [BODY] -> prints the response body, then the HTTP code on its own last line.
@@ -136,7 +173,8 @@ save_projects() {
   local out
   out=$(api GET /project) || { echo '{}' >"$work/names"; return; }
   if [[ ${out##*$'\n'} == 200 ]]; then
-    sed '$d' <<<"$out" | jq -c 'map({(.id // "" | tostring): (.name // "" | tostring | .[:100])}) | add // {}' >"$work/names" \
+    sed '$d' <<<"$out" | jq -cs "$ONE_JSON"' | if type == "array" then . else error("not a list") end
+        | map(select(type == "object") | {(.id // "" | tostring): (.name // "" | tostring | .[:100])}) | add // {}' 2>/dev/null >"$work/names" \
       || echo '{}' >"$work/names"
   else
     echo '{}' >"$work/names"
@@ -148,16 +186,17 @@ save_projects() {
 # so the widget never has to hold more than that.
 slim_tasks() {
   save_projects
-  jq -c --slurpfile names "$work/names" \
-    '($names[0] // {}) as $names
-     | [.[] | select(.status == 0 or .status == null)] | .[:30]
+  jq -cs --slurpfile names "$work/names" \
+    "$ONE_JSON"' | if type == "array" then . else error("not a list") end
+     | ($names[0] // {}) as $names
+     | [.[] | select(type == "object" and (.status == 0 or .status == null))] | .[:30]
      | map((.projectId // "" | tostring) as $p
         | {id: (.id // "" | tostring | .[:64]),
            projectId: ($p | .[:64]),
            title: (.title // "" | tostring | .[:300]),
            project: (($names[$p] // (if $p | startswith("inbox") then "Inbox" else "" end)) | .[:100]),
            acct: $ENV.ACCT})' \
-    >"$work/tasks" || { echo "error"; return 1; }
+    2>/dev/null >"$work/tasks" || { echo "error"; return 1; }
   (($(stat -c %s "$work/tasks") <= MAX_LIST)) || { echo "error"; return 1; }
   cat "$work/tasks"
 }
@@ -211,7 +250,13 @@ send_record() {
 # twice by two senders. Records, ids and accounts reach jq on stdin or through the
 # environment, never as arguments.
 QUEUE_MAX=1000
+QUEUE_BYTES=$((4 * 1024 * 1024)) # 1,000 records of at most 2 KB fit well inside
+RECORD_BYTES=2048
 QDIR=$(dirname "$QUEUE")
+
+# The queue is only read or written while it is a regular file of this user's (not a
+# link, a pipe or a device) of a sane size, or not there yet.
+queue_ok() { plain_or_absent "$QUEUE" "$QUEUE_BYTES"; }
 
 # Flushes the queue folder, so a created, replaced or removed file's entry is on disk too.
 sync_dir() { sync "$QDIR" 2>/dev/null; }
@@ -223,6 +268,7 @@ lock_queue() { flock -w 10 9; }
 # does its output, flushed to disk, replace the queue (and the folder is flushed). Any
 # failure leaves the old file as it was: a resend beats a loss.
 rewrite_queue() {
+  rm -f "$QUEUE.tmp" || return 1   # whatever a leftover is, it's replaced by a fresh file
   if ! "$@" <"$QUEUE" >"$QUEUE.tmp" || ! sync "$QUEUE.tmp"; then rm -f "$QUEUE.tmp"; return 1; fi
   if [[ -s $QUEUE.tmp ]]; then mv -f "$QUEUE.tmp" "$QUEUE" || { rm -f "$QUEUE.tmp"; return 1; }
   else rm -f "$QUEUE.tmp" "$QUEUE" || return 1; fi
@@ -237,6 +283,7 @@ queue_add() {
   local line size lines rc=0
   line=$(QA=$2 QI=$3 jq -c '{acct: $ENV.QA, id: $ENV.QI, record: .}' <<<"$1") && [[ -n $line ]] || return 1
   lock_queue || return 1
+  queue_ok || { flock -u 9; return 1; }
   # Already saved (the same session logged twice): nothing to add.
   if [[ -s $QUEUE ]] && grep -qF "\"id\":\"$3\"" "$QUEUE"; then flock -u 9; return 0; fi
   size=0
@@ -270,6 +317,7 @@ queue_add() {
 next_record() {
   local out="" rc=0
   lock_queue || return 1
+  queue_ok || { flock -u 9; return 2; }
   if [[ -s $QUEUE ]]; then
     printf '%s\n' $sent_ids $dropped_ids >"$work/skip"
     out=$(jq -cR --rawfile skip "$work/skip" '(reduce ($skip | split("\n"))[] as $x ({}; .[$x] = true)) as $s
@@ -297,6 +345,7 @@ next_record() {
 forget_record() {
   local rc=0
   lock_queue || return 1
+  queue_ok || { flock -u 9; return 1; }
   [[ ! -s $QUEUE ]] || RID=$1 rewrite_queue jq -cR 'try fromjson catch null | select(type == "object" and .id != $ENV.RID)' || rc=1
   flock -u 9
   return $rc
@@ -311,8 +360,9 @@ def strict: [epoch] | if length == 1 then .[0] else error("not a time") end;'
 
 # already_logged RECORD -> 0 TickTick already has a focus with this start and end, 1 it
 # doesn't, 2 couldn't tell (then nothing is sent). "It doesn't" needs a well-formed answer:
-# a JSON list in which every entry is an object with a readable start and end time.
-# Anything else (another shape, an entry without valid times, an empty body) is "couldn't tell".
+# exactly one JSON value, a list, in which every entry is an object with a readable start and end time.
+# Anything else (another shape, an entry without valid times, an empty body, several JSON
+# values or anything after the list) is "couldn't tell".
 already_logged() {
   local q out code
   q=$(jq -r "$JQ_EPOCH"' "from=\(.startTime | epoch - 60 | strftime("%Y-%m-%dT%H:%M:%S%%2B0000"))&to=\(.endTime | epoch + 60 | strftime("%Y-%m-%dT%H:%M:%S%%2B0000"))&type=0"' <<<"$1" 2>/dev/null) \
@@ -320,8 +370,9 @@ already_logged() {
   out=$(api GET "/focus?$q") || return 2
   code=${out##*$'\n'}
   [[ $code == 200 ]] || return 2
-  sed '$d' <<<"$out" | R="$1" jq -e "$JQ_EPOCH"' ($ENV.R | fromjson) as $r
+  sed '$d' <<<"$out" | R="$1" jq -e -s "$JQ_EPOCH"' ($ENV.R | fromjson) as $r
       | ($r.startTime | strict) as $s | ($r.endTime | strict) as $e
+      | '"$ONE_JSON"'
       | if type != "array" then error("not a list") else . end
       | map(if type == "object" and (.startTime | type) == "string" and (.endTime | type) == "string"
             then [(.startTime | strict), (.endTime | strict)] else error("not a focus record") end)
@@ -381,13 +432,15 @@ upcoming)
 focus)
   owner=$(jq -r 'if (.acct | type) == "string" then .acct else "" end' <<<"$request")
   record=$(jq -c 'if (.record | type) == "object" then .record else {} end' <<<"$request")
-  [[ $record != "{}" ]] || { echo "bad-record"; exit 1; }
+  [[ $record != "{}" && ${#record} -le $RECORD_BYTES ]] || { echo "bad-record"; exit 1; }
   # A session with no account (started before the token was set, its account never
   # confirmed, or from an older version) is never sent: there's no telling whose time it is.
   [[ $owner =~ ^[0-9a-f]{16}$ ]] || { echo "no-account"; exit 1; }
   if [[ ! -d $QDIR ]]; then
     mkdir -p "$QDIR" && sync "$(dirname "$QDIR")" 2>/dev/null || { echo "save-failed"; exit 1; }
   fi
+  # The lock files are opened only as plain files of this user's (a pipe would block here).
+  plain_or_absent "$QUEUE.lock" 0 && plain_or_absent "$QUEUE.send" 0 || { echo "save-failed"; exit 1; }
   exec 9>>"$QUEUE.lock" 8>>"$QUEUE.send" || { echo "save-failed"; exit 1; }
   # The same session (account and start) always gets the same id, so saving it twice keeps one.
   start=$(jq -r '.startTime // "" | tostring' <<<"$record")
@@ -427,7 +480,7 @@ complete)
   echo "ok"
   ;;
 *)
-  echo "usage: ticktick.sh search|upcoming|focus|complete  (request as one JSON line on stdin)" >&2
+  echo "usage: ticktick.sh present|account|search|upcoming|focus|complete  (request as one JSON line on stdin)" >&2
   exit 1
   ;;
 esac

@@ -403,7 +403,7 @@ Panel {
     else if (result === "other-account")
       root.notify("󰔟", "Session kept for its account", "It started under another TickTick token and will be sent once that token is back.")
     else if (result === "no-token")
-      root.notify("󰔟", "Session kept", "There's no usable token in ~/.config/omarchy/ticktick-token right now; it's sent once there is.")
+      root.notify("󰔟", "Session kept", "There's no usable token in ~/.config/omarchy/ticktick-token right now (it must be a file of yours with mode 600); it's sent once there is.")
     else if (result === "no-account")
       root.notify("󰀦", "Session not logged", "It has no TickTick account attached (no token when it started, the token changed around its start, or its account couldn't be confirmed), so it isn't sent anywhere.")
     else if (result === "queued" && !stuck)
@@ -417,13 +417,28 @@ Panel {
   }
 
 
+  // Whether a usable token is there. The shell only watches the file for changes and
+  // never reads it: the helper checks it (a private regular file of this user's, small)
+  // and answers yes or no.
   FileView {
     path: Quickshell.env("HOME") + "/.config/omarchy/ticktick-token"
+    preload: false
     watchChanges: true
     printErrors: false
-    onFileChanged: reload()
-    onLoaded: root.hasToken = text().trim().length > 0
-    onLoadFailed: root.hasToken = false
+    onFileChanged: tokenProc.check()
+  }
+
+  Process {
+    id: tokenProc
+    property bool again: false
+    function check() { if (running) again = true; else running = true }
+    command: [root.ticktickScript, "present"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.hasToken = String(text || "").trim() === "yes"
+    }
+    onExited: if (again) { again = false; Qt.callLater(function() { tokenProc.running = true }) }
+    Component.onCompleted: check()
   }
 
   // ---- TickTick task picker.
@@ -685,6 +700,58 @@ Panel {
     onTriggered: ownerLock.running = true
   }
 
+  // ---- Small files of the widget's own (the timer state, the request file) are never
+  // read by the shell directly. A file view only watches for changes and writes; reading
+  // goes through a short script that hands the content over only if the file is a regular
+  // file of this user's, no bigger than maxBytes, checked on the open file, and that is
+  // timed, so a pipe, a device or a huge file in its place can't stall or fill the shell.
+  readonly property string safeRead: '[ -f "$1" ] && [ -O "$1" ] || exit 1\n'
+    + 'exec 3<"$1" || exit 1\n'
+    + 'set -- $(stat -Lc "%f %u %s" /proc/self/fd/3) "$2"\n'
+    + '[ $# -eq 4 ] && [ $(( 0x$1 & 0170000 )) -eq $(( 0100000 )) ] && [ "$2" = "$(id -u)" ] && [ "$3" -le "$4" ] || exit 1\n'
+    + 'exec head -c "$4" <&3\n'
+
+  component SafeFile: Scope {
+    id: safe
+    property string path: ""
+    property int maxBytes: 65536
+    property bool ready: false
+    property bool again: false
+    signal loaded(string text)
+    signal loadFailed()
+    function setText(text) { view.setText(text) }
+    function reload() {
+      if (path === "") return
+      if (reader.running) again = true
+      else reader.running = true
+    }
+    onPathChanged: if (ready) reload()
+    Component.onCompleted: { ready = true; reload() }
+
+    FileView {
+      id: view
+      path: safe.path
+      preload: false
+      watchChanges: true
+      printErrors: false
+      onFileChanged: safe.reload()
+    }
+
+    Process {
+      id: reader
+      command: ["timeout", "5", "sh", "-c", root.safeRead, "sh", safe.path, String(safe.maxBytes)]
+      stdout: StdioCollector {
+        waitForEnd: true
+        onStreamFinished: {
+          var t = String(text || "")
+          if (t.length > 0 && t.length <= safe.maxBytes) safe.loaded(t)
+          else safe.loadFailed()
+        }
+      }
+      onExited: if (safe.again) { safe.again = false; Qt.callLater(safe.reload) }
+    }
+  }
+
   // ---- Persist the timer across shell restarts and share it between the bars:
   // every copy follows the state file, so a pause on one bar shows on all.
 
@@ -779,13 +846,10 @@ Panel {
     }
   }
 
-  FileView {
+  SafeFile {
     id: stateFile
     path: Quickshell.env("HOME") + "/.local/state/omarchy/pomodoro.json"
-    watchChanges: true
-    printErrors: false
-    onFileChanged: reload()
-    onLoaded: root.restoreState(text())
+    onLoaded: function(text) { root.restoreState(text) }
     onLoadFailed: root.stateRestored = true
   }
 
@@ -822,17 +886,14 @@ Panel {
     }
   }
 
-  FileView {
+  SafeFile {
     id: requestFile
     path: root.runtimeReady ? root.runtimeDir + "/request.json" : ""
-    watchChanges: true
-    printErrors: false
-    onFileChanged: reload()
-    onLoaded: {
-      if (root.requestPrimed) root.handleRequest(text())
+    onLoaded: function(text) {
+      if (root.requestPrimed) root.handleRequest(text)
       else {
         root.requestPrimed = true
-        try { root.lastRequestId = String(JSON.parse(text()).id || "") } catch (e) {}
+        try { root.lastRequestId = String(JSON.parse(text).id || "") } catch (e) {}
       }
     }
     onLoadFailed: root.requestPrimed = true
