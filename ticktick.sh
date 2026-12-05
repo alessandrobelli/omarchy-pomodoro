@@ -191,14 +191,16 @@ send_record() {
   return $status
 }
 
-# ---- The queue: one JSON line per unsent record, {"acct", "id", "record"}.
+# ---- The queue: one JSON line per unsent record, {"acct", "id", "record", "tried"?}.
 #
 # Every finished session is appended (and flushed to disk) before anything is sent, then
 # the queue is sent oldest first, one record at a time, each removed from the file as soon
 # as TickTick has it. A record is only sent while the queue file can be rewritten (checked
 # just before each send), so a full or read-only disk stops sending instead of resending.
-# A kill, a restart or a full disk loses nothing; a record whose answer never arrived
-# (killed, timed out after TickTick took it) can be sent once more. Sending stops at the
+# A kill, a restart or a full disk loses nothing. Each record is marked "tried" on disk
+# just before it's sent; a tried record still in the queue (its answer was lost, or its
+# line couldn't be removed afterwards) is only sent again if TickTick's own list of focus
+# records doesn't already have one with the same start and end. Sending stops at the
 # first failure worth retrying (network, rate limit), so an unreachable TickTick costs one
 # try, not one per queued record, and after two records in a row are refused for good.
 # A record's id comes from its account and start time, so the same session saved twice
@@ -256,59 +258,77 @@ queue_add() {
   return $rc
 }
 
-# Ids TickTick already has (or refused for good) whose line couldn't be removed from the
-# queue (the disk filled up between the check and the removal). Kept in the scratch folder
-# (XDG_RUNTIME_DIR, memory, not the disk that just filled) and skipped until the queue can
-# be rewritten.
-SENT="$scratch/pomodoro-ticktick-sent"
-
-# next_record: under the file lock, tidy the queue (lines from older versions: a bare record
-# has no account and can never be sent, so it goes; one with an account but no id gets an
-# id; ids in QUEUE.sent go, and then that list is cleared) and print the oldest line for the
-# current account that isn't in the sent list or already handled in this run, or nothing.
-# Returns 2 when the queue can't be rewritten: then nothing is handed out, because a record
-# sent now might not be removable afterwards. 1 when the lock couldn't be had.
+# next_record: under the file lock, pick the oldest line for the current account not already
+# handled in this run, then rewrite the queue: tidied (lines from older versions: a bare
+# record has no account and can never be sent, so it goes; one with an account but no id
+# gets an id) and with that line marked "tried" *before* it is sent. The mark is on disk
+# from then on, so if the answer is lost (killed, timed out) or the line can't be removed
+# after TickTick took it, even across a reboot, the record is checked against TickTick
+# before it's ever sent again. Prints the line as it was before this mark, or nothing. Returns 2 when the queue can't
+# be rewritten (then nothing is handed out: it couldn't be marked, nor removed afterwards),
+# 1 when the lock couldn't be had.
 next_record() {
   local out="" rc=0
   lock_queue || return 1
   if [[ -s $QUEUE ]]; then
-    { cat "$SENT" 2>/dev/null; printf '%s\n' $sent_ids $dropped_ids; } >"$work/skip"
-    local skip='(reduce ($skip | split("\n"))[] as $x ({}; .[$x] = true)) as $s'
-    if NOW=$(date +%s%N) rewrite_queue jq -cR --rawfile skip "$work/skip" "$skip"' | try fromjson catch null
+    printf '%s\n' $sent_ids $dropped_ids >"$work/skip"
+    out=$(jq -cR --rawfile skip "$work/skip" '(reduce ($skip | split("\n"))[] as $x ({}; .[$x] = true)) as $s
+        | try fromjson catch null
+        | select(type == "object" and .acct == $ENV.ACCT and (.id | type) == "string"
+                 and (.record | type) == "object" and ($s[.id] | not))' <"$QUEUE" | head -n 1)
+    local cid=""
+    [[ -z $out ]] || cid=$(jq -r '.id' <<<"$out")
+    if CID=$cid NOW=$(date +%s%N) rewrite_queue jq -cR 'try fromjson catch null
         | select(type == "object" and (.acct | type) == "string" and (.record | type) == "object")
         | if (.id | type) == "string" then . else .id = "old-\(input_line_number)-\($ENV.NOW)" end
-        | select($s[.id] | not)'; then
-      rm -f "$SENT"
+        | if .id == $ENV.CID then .tried = true else . end'; then
+      :   # out is the line as it was: its "tried" says whether an earlier attempt may have landed
     else
-      rc=2
+      out="" rc=2
     fi
-    ((rc)) || [[ ! -s $QUEUE ]] || out=$(jq -cR --rawfile skip "$work/skip" "$skip"' | try fromjson catch null
-        | select(type == "object" and .acct == $ENV.ACCT and (.id | type) == "string" and ($s[.id] | not))' \
-      <"$QUEUE" | head -n 1)
   fi
   flock -u 9
   printf '%s' "$out"
   return $rc
 }
 
-# forget_record ID: under the file lock, remove that line (sent, or refused for good); if the
-# queue can't be rewritten, note the id in QUEUE.sent instead. Fails only if neither worked.
+# forget_record ID: under the file lock, remove that line (sent, or refused for good).
+# A failure leaves it in the queue, marked "tried", so it's checked before any resend.
 forget_record() {
   local rc=0
   lock_queue || return 1
-  if ! { [[ ! -s $QUEUE ]] || RID=$1 rewrite_queue jq -cR 'try fromjson catch null | select(type == "object" and .id != $ENV.RID)'; }; then
-    printf '%s\n' "$1" 2>/dev/null >>"$SENT" || rc=1
-  fi
+  [[ ! -s $QUEUE ]] || RID=$1 rewrite_queue jq -cR 'try fromjson catch null | select(type == "object" and .id != $ENV.RID)' || rc=1
   flock -u 9
   return $rc
 }
 
+# Times in TickTick's and the widget's formats ("2026-12-05T10:33:18+0100",
+# "2026-11-30T09:50:24.000+0000") as epoch seconds.
+JQ_EPOCH='def epoch: capture("^(?<d>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(\\.[0-9]+)?(?<sg>[+-])(?<h>[0-9]{2}):?(?<m>[0-9]{2})$")
+  | (.d + "Z" | fromdateiso8601) - ((.sg + "1" | tonumber) * ((.h | tonumber) * 3600 + (.m | tonumber) * 60));'
+
+# already_logged RECORD -> 0 TickTick already has a focus with this start and end, 1 it
+# doesn't, 2 couldn't tell (then nothing is sent).
+already_logged() {
+  local q out code
+  q=$(jq -r "$JQ_EPOCH"' "from=\(.startTime | epoch - 60 | strftime("%Y-%m-%dT%H:%M:%S%%2B0000"))&to=\(.endTime | epoch + 60 | strftime("%Y-%m-%dT%H:%M:%S%%2B0000"))&type=0"' <<<"$1" 2>/dev/null) \
+    && [[ $q =~ ^from=[0-9T:%B-]+\&to=[0-9T:%B-]+\&type=0$ ]] || return 2
+  out=$(api GET "/focus?$q") || return 2
+  code=${out##*$'\n'}
+  [[ $code == 200 ]] || return 2
+  sed '$d' <<<"$out" | R="$1" jq -e "$JQ_EPOCH"' ($ENV.R | fromjson) as $r
+      | ($r.startTime | epoch) as $s | ($r.endTime | epoch) as $e
+      | any(.[]?; ((.startTime // "" | try epoch catch -1) - $s | fabs) <= 1
+                  and ((.endTime // "" | try epoch catch -1) - $e | fabs) <= 1)' >/dev/null
+  case $? in 0) return 0 ;; 1) return 1 ;; *) return 2 ;; esac
+}
+
 # send_queue: sends the current account's queued records, oldest first. Sets sent_ids,
 # dropped_ids, token_refused, stuck; stops at the first retryable failure, a refused token,
-# a record that was sent but couldn't be marked as sent (so a broken disk can't turn into a
-# stream of repeats), or a TERM/INT/HUP (bash runs the trap once the request in flight has
-# finished, so that record's outcome is still written down). Each id is tried at most once
-# per run, whatever the file says.
+# a queue that can't be rewritten (nothing is sent that couldn't be marked and removed),
+# or a TERM/INT/HUP (bash runs the trap once the request in flight has finished, so that
+# record's outcome is still written down). A record marked "tried" is only sent again if
+# TickTick doesn't already have it. Each id is tried at most once per run.
 sent_ids=" " dropped_ids=" " token_refused=0 stuck=0 stop=0
 send_queue() {
   local line id record status refused=0 got
@@ -319,8 +339,14 @@ send_queue() {
     [[ -n $line ]] || break
     id=$(jq -r '.id' <<<"$line")
     record=$(jq -c '.record' <<<"$line")
-    send_record "$record"
-    status=$?
+    status=1
+    if [[ $(jq -r '.tried // false' <<<"$line") == true ]]; then
+      already_logged "$record"
+      case $? in 0) status=0 ;; 1) send_record "$record"; status=$? ;; *) status=1 ;; esac
+    else
+      send_record "$record"
+      status=$?
+    fi
     case $status in
     0) refused=0; sent_ids+="$id "; forget_record "$id" || { stuck=1; break; } ;;
     2) dropped_ids+="$id "; forget_record "$id" || { stuck=1; break; }

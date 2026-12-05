@@ -65,7 +65,7 @@ need them:
 ```bash
 rm -f ~/.local/state/omarchy/pomodoro.json ~/.local/state/omarchy/pomodoro-ticktick-queue.jsonl*
 rm -f ~/.config/omarchy/ticktick-token
-rm -rf "${XDG_RUNTIME_DIR:-$HOME/.local/state/omarchy}"/{alessandrobelli-pomodoro,pomodoro-ticktick.*,pomodoro-ticktick-sent}
+rm -rf "${XDG_RUNTIME_DIR:-$HOME/.local/state/omarchy}"/{alessandrobelli-pomodoro,pomodoro-ticktick.*}
 ```
 
 ## Use
@@ -107,10 +107,12 @@ the time actually focused, the paused time, and the task. Each finished session
 is first saved to a queue in `~/.local/state/omarchy/` (it only counts as saved
 once the file and its folder are on disk), even while the token file is missing
 or being rewritten. Then the queue is sent oldest first, each session removed as
-soon as TickTick has it, so a restart or a dropped connection loses nothing. A
-session whose answer never arrived (the helper was killed, or the request timed
-out after TickTick had already taken it) can be sent once more; nothing else is
-sent twice. The same session saved twice (say, by two bars) is kept once.
+soon as TickTick has it, so a restart or a dropped connection loses nothing.
+Each session is marked as tried in the queue file just before it's sent. If its
+answer never arrives (the helper is killed, the request times out after
+TickTick took it) or it can't be removed afterwards, the mark stays on disk,
+across reboots too, and the session is only sent again if TickTick's list of
+focus records doesn't already have one with the same start and end. The same session saved twice (say, by two bars) is kept once.
 Sessions are only sent while the queue file can be updated, so a full or
 read-only disk pauses sending, with a notification, instead of sending the same
 session over and over. If TickTick can't be reached, refuses the token, or
@@ -160,7 +162,7 @@ requests.
 | Owner lock, requests between bars, mpv socket | `$XDG_RUNTIME_DIR/alessandrobelli-pomodoro/` (mode 0700; `~/.local/state/omarchy/alessandrobelli-pomodoro/` without `XDG_RUNTIME_DIR`) |
 | TickTick token | `~/.config/omarchy/ticktick-token` |
 | Unsent TickTick sessions | `~/.local/state/omarchy/pomodoro-ticktick-queue.jsonl` (plus `.lock` and `.send` lock files) |
-| TickTick helper scratch folders (curl config with the token, removed after each request; a leftover from a killed helper, one no running helper holds, is removed on the next run), and `pomodoro-ticktick-sent` (ids already sent while the queue file couldn't be updated) | `$XDG_RUNTIME_DIR/pomodoro-ticktick.*`, or `~/.local/state/omarchy/pomodoro-ticktick.*` without `XDG_RUNTIME_DIR` |
+| TickTick helper scratch folders (curl config with the token, removed after each request; a leftover from a killed helper, one no running helper holds, is removed on the next run) | `$XDG_RUNTIME_DIR/pomodoro-ticktick.*`, or `~/.local/state/omarchy/pomodoro-ticktick.*` without `XDG_RUNTIME_DIR` |
 
 To remove everything: `omarchy plugin remove alessandrobelli.pomodoro`, then
 delete `~/.local/state/omarchy/pomodoro*`, `~/.local/state/omarchy/alessandrobelli-pomodoro/`
