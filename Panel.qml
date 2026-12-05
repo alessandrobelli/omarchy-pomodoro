@@ -225,7 +225,8 @@ Panel {
 
   function reset() {
     phase = "idle"
-    phaseId = 0
+    // A new id, so copies can tell this state is newer than the session it ends.
+    phaseId = Date.now()
     running = false
     remainingMs = 0
     sessionsDone = 0
@@ -248,7 +249,11 @@ Panel {
   // the previous token's: when a segment starts, the helper is asked for the
   // fingerprint of the token on disk *after* that moment. Until it answers the
   // session is "pending" and can't be sent anywhere; the answer only applies to
-  // the segment that asked (a newer start asks again).
+  // the segment that asked (a newer start asks again). The helper also says when
+  // the token file last changed: if that's after the segment started (or within two
+  // seconds of it: file clocks can be coarse), the token on disk now may not be the
+  // one the session started under, so the session gets no account at all rather
+  // than possibly the wrong one.
   property string focusAccount: ""
   property real accountFor: 0
 
@@ -267,9 +272,9 @@ Panel {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
-        var a = String(text || "").trim()
+        var m = /^([0-9a-f]{16}) ([0-9]{1,16})$/.exec(String(text || "").trim())
         if (accountProc.askedFor !== root.focusStartedAt || root.focusAccount !== "pending") return
-        root.focusAccount = /^[0-9a-f]{16}$/.test(a) ? a : ""
+        root.focusAccount = m && Number(m[2]) < accountProc.askedFor - 2000 ? m[1] : ""
         root.saveState()
       }
     }
@@ -294,10 +299,14 @@ Panel {
   // t is the task the time counts towards (the current one when left out);
   // s holds focusStartedAt, pauseMs and pausedAt (the live timer when left out).
   function logFocus(endMs, t, s) {
-    if (!ticktickLogging || !hasToken) return
+    if (!ticktickLogging) return
     if (t === undefined) t = task
     s = s || root
     var acct = s.focusAccount || ""
+    // A session bound to an account is always handed to the helper, which saves it even
+    // while the token file is missing or being rewritten. Without a token and without an
+    // account, TickTick simply isn't set up.
+    if (!hasToken && !/^[0-9a-f]{16}$/.test(acct)) return
     var paused = s.pauseMs + (s.pausedAt > 0 ? endMs - s.pausedAt : 0)
     // Sessions from before logging existed have no start; work it back from the clock.
     var start = s.focusStartedAt > 0 ? s.focusStartedAt : endMs - (phaseTotalMs - leftMs) - paused
@@ -313,8 +322,12 @@ Panel {
     }
     // A task from another account isn't attached: its id means nothing there.
     if (t && t.id && t.acct && t.acct === acct) record.taskId = t.id
-    focusLogs.push(JSON.stringify({ acct: acct, record: record }))
-    sendNextFocusLog()
+    // A helper per session, started right away: each saves its record to the queue on
+    // disk at once (nothing waits in memory, where a shell restart would lose it), and
+    // they take turns sending through the helper's own locks.
+    var p = logProcComponent.createObject(root, { request: JSON.stringify({ acct: acct, record: record }) })
+    if (p) p.running = true
+    else notify("󰀦", "Session lost", "The TickTick helper couldn't be started.")
   }
 
   // A focus that ran out while the shell was down, logged once this copy is
@@ -322,7 +335,9 @@ Panel {
   property var expiredFocus: null
 
   function logExpiredFocus() {
-    if (!expiredFocus || !isOwner || !hasToken) return
+    if (!expiredFocus || !isOwner) return
+    // Not set up (yet): wait for the token file to load.
+    if (!hasToken && !/^[0-9a-f]{16}$/.test(expiredFocus.focusAccount || "")) return
     var f = expiredFocus
     expiredFocus = null
     logFocus(f.endsAt, task, f)
@@ -333,56 +348,74 @@ Panel {
   onIsOwnerChanged: { logExpiredFocus(); adoptPendingAccount() }
   onHasTokenChanged: logExpiredFocus()
 
-  property var focusLogs: []
-
-  function sendNextFocusLog() {
-    if (logProc.running || focusLogs.length === 0) return
-    logProc.request = focusLogs.shift()
-    logProc.command = [ticktickScript, "focus"]
-    logProc.running = true
-  }
-
   // Requests go to ticktick.sh as one JSON line on stdin, never as arguments,
   // so task ids, search text and focus records stay out of the process list.
-  Process {
-    id: logProc
-    property string request: ""
-    stdinEnabled: true
-    onStarted: {
-      write(request + "\n")
-      request = ""
-    }
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: {
-        var words = String(text || "").trim().split(" ")
-        var result = words[0]
-        var dropped = 0
-        for (var i = 1; i < words.length; i++) {
-          var m = /^dropped:(\d+)$/.exec(words[i])
-          if (m) dropped = parseInt(m[1])
+  Component {
+    id: logProcComponent
+    Process {
+      id: proc
+      property string request: ""
+      property bool answered: false
+      property bool ended: false
+      command: [root.ticktickScript, "focus"]
+      stdinEnabled: true
+      onStarted: {
+        write(request + "\n")
+        request = ""
+      }
+      stdout: StdioCollector {
+        waitForEnd: true
+        onStreamFinished: {
+          root.focusLogResult(text)
+          proc.answered = true
+          if (proc.ended) proc.destroy()
         }
-        if (dropped > 0)
-          root.notify("󰀦", "TickTick refused older sessions",
-            dropped + (dropped === 1 ? " saved session was" : " saved sessions were") + " refused for good and dropped.")
-        if (result === "save-failed")
-          root.notify("󰀦", "Session lost", "TickTick couldn't be reached and saving it for later failed (disk full?).")
-        else if (result === "other-account")
-          root.notify("󰔟", "Session kept for its account", "It started under another TickTick token and will be sent once that token is back.")
-        else if (result === "no-account")
-          root.notify("󰀦", "Session not logged", "It has no TickTick account attached (no token when it started, or its account couldn't be confirmed), so it isn't sent anywhere.")
-        else if (result === "queued")
-          root.notify("󰔟", "TickTick unreachable", "The session is saved and will be sent with the next one.")
-        else if (result === "auth")
-          root.notify("󰀦", "TickTick refused the token", "Sessions are kept and sent once ~/.config/omarchy/ticktick-token works again.")
-        else if (result === "rejected")
-          root.notify("󰀦", "TickTick rejected the session", "It was refused even without its task, so it wasn't logged.")
-        else if (result !== "ok")
-          root.notify("󰀦", "TickTick logging failed", "Check the token in ~/.config/omarchy/ticktick-token.")
+      }
+      onExited: {
+        ended = true
+        if (answered) destroy()
       }
     }
-    onExited: Qt.callLater(root.sendNextFocusLog)
   }
+
+  function focusLogResult(text) {
+    var words = String(text || "").trim().split(" ")
+    var result = words[0]
+    var dropped = 0, evicted = 0
+    for (var i = 1; i < words.length; i++) {
+      var m = /^(dropped|evicted):(\d+)$/.exec(words[i])
+      if (m && m[1] === "dropped") dropped = parseInt(m[2])
+      if (m && m[1] === "evicted") evicted = parseInt(m[2])
+    }
+    var stuck = words.indexOf("stuck") > 0
+    if (stuck)
+      root.notify("󰀦", "TickTick sending paused", "The queue file can't be updated (disk full?), so nothing more is sent until it can. Saved sessions stay saved.")
+    if (dropped > 0)
+      root.notify("󰀦", "TickTick refused older sessions",
+        dropped + (dropped === 1 ? " saved session was" : " saved sessions were") + " refused for good and dropped.")
+    if (evicted > 0)
+      root.notify("󰀦", "Oldest unsent sessions dropped",
+        "The queue holds at most 1,000 unsent sessions; the oldest " + (evicted === 1 ? "one was" : evicted + " were") + " dropped.")
+    if (result === "save-failed")
+      root.notify("󰀦", "Session lost", "It couldn't be saved for sending (disk full?), so it won't be logged.")
+    else if (result === "save-unsure")
+      root.notify("󰀦", "Session may be lost", "Saving it failed and couldn't be cleanly undone (disk full?): it may or may not be logged later.")
+    else if (result === "other-account")
+      root.notify("󰔟", "Session kept for its account", "It started under another TickTick token and will be sent once that token is back.")
+    else if (result === "no-token")
+      root.notify("󰔟", "Session kept", "There's no usable token in ~/.config/omarchy/ticktick-token right now; it's sent once there is.")
+    else if (result === "no-account")
+      root.notify("󰀦", "Session not logged", "It has no TickTick account attached (no token when it started, the token changed around its start, or its account couldn't be confirmed), so it isn't sent anywhere.")
+    else if (result === "queued" && !stuck)
+      root.notify("󰔟", "TickTick unreachable", "The session is saved and will be sent with the next one.")
+    else if (result === "auth")
+      root.notify("󰀦", "TickTick refused the token", "Sessions are kept and sent once ~/.config/omarchy/ticktick-token works again.")
+    else if (result === "rejected")
+      root.notify("󰀦", "TickTick rejected the session", "It was refused even without its task, so it wasn't logged.")
+    else if (result !== "ok" && result !== "saved" && result !== "queued")
+      root.notify("󰀦", "TickTick logging failed", "Check the token in ~/.config/omarchy/ticktick-token.")
+  }
+
 
   FileView {
     path: Quickshell.env("HOME") + "/.config/omarchy/ticktick-token"
@@ -677,10 +710,10 @@ Panel {
   // A lookup started on a bar that went away (monitor unplugged) never answers; the
   // owner asks again, still only for this segment.
   function adoptPendingAccount() {
-    if (isOwner && focusAccount === "pending" && !accountProc.running) {
-      accountFor = focusStartedAt
-      accountProc.running = true
-    }
+    if (!isOwner || focusAccount !== "pending") return
+    // A lookup still running answers for an older segment and asks again when it exits.
+    accountFor = focusStartedAt
+    if (!accountProc.running) accountProc.running = true
   }
 
   // A session restored after a restart keeps its account; one whose lookup never
@@ -698,6 +731,13 @@ Panel {
     var saved
     try { saved = JSON.parse(raw) } catch (e) { return }
     if (!saved) return
+    // A snapshot older than the phase this copy is in (a copy that hadn't seen the
+    // phase end yet pausing or resuming it) is ignored, so a finished focus can't come
+    // back and be logged twice; the owner writes its own state back over it.
+    if (!first && (saved.phaseId || 0) < phaseId) {
+      if (isOwner) saveState()
+      return
+    }
     // Another copy has written newer state, so it dealt with the expired focus.
     if (!first) expiredFocus = null
     var active = saved.phase === "focus" || saved.phase === "break"

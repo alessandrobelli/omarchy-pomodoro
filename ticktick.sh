@@ -5,18 +5,24 @@
 # (search text, task and list ids, focus records) shows up in the process
 # list. The command name is the only argument:
 #
-#   ticktick.sh account    (no input)                      the current account's fingerprint (see acct below)
+#   ticktick.sh account    (no input)                      "<fingerprint> <ms>": the current account (see acct below)
+#                                                          and when the token file last changed (its ctime, ms)
 #   ticktick.sh search     {"keywords": "..."}             matching undone tasks as [{id, projectId, title, project, acct}]
 #   ticktick.sh upcoming   (no input)                      undone tasks due in the next two weeks, same shape
 #   ticktick.sh focus      {"acct": .., "record": {..}}    log a focus record for the account its session started
 #                                                          under. The record is saved to the queue on disk first,
 #                                                          then the queue is sent oldest first. Answers: ok, queued
-#                                                          (kept, retried with the next one), other-account (kept for
-#                                                          its own account), auth (token refused, kept), rejected
-#                                                          (refused for good, dropped), no-account (session has no
-#                                                          account, not sent) or save-failed (couldn't be saved:
-#                                                          lost); " dropped:N" is added when N older queued records
-#                                                          were refused for good and dropped.
+#                                                          (kept, retried with the next one), saved (kept, another
+#                                                          helper is sending), other-account (kept for its own
+#                                                          account), no-token (kept: no usable token right now),
+#                                                          auth (token refused, kept), rejected (refused for good,
+#                                                          dropped), no-account (session has no account, not sent),
+#                                                          save-failed (couldn't be saved: lost) or save-unsure
+#                                                          (saving failed and couldn't be cleanly undone). Extra
+#                                                          words: " dropped:N" (N older queued records refused for
+#                                                          good and dropped), " evicted:N" (N oldest records pushed
+#                                                          out by the 1,000 cap), " stuck" (the queue file can't be
+#                                                          updated, so nothing more is sent until it can).
 #   ticktick.sh complete   {"projectId": .., "taskId": .., "acct": ..}
 #                                                          mark a task done; other-account if it isn't this account's
 #
@@ -32,30 +38,57 @@ QUEUE="$HOME/.local/state/omarchy/pomodoro-ticktick-queue.jsonl"
 MAX_BYTES=$((4 * 1024 * 1024)) # the biggest TickTick response read; anything larger is refused
 MAX_LIST=98304                 # the biggest task list handed to the widget (30 rows of capped fields fit easily)
 
-[[ -r $TOKEN_FILE ]] || { echo "no-token"; exit 2; }
-token=$(tr -d '[:space:]' <"$TOKEN_FILE")
-[[ $token =~ ^[A-Za-z0-9._-]+$ ]] || { echo "no-token"; exit 2; }
+# The token file's identity and change time (ctime, which nothing can set back), for the
+# link itself and for what it points to (switching accounts by re-pointing a symlink
+# changes only the link's), taken before and after reading it: a token swapped while it's
+# being read isn't trusted.
+token_stamp() { stat -c '%d:%i:%.3Z' "$TOKEN_FILE" 2>/dev/null && stat -Lc '%d:%i:%.3Z' "$TOKEN_FILE" 2>/dev/null; }
+token="" acct="" stamp=""
+if [[ -r $TOKEN_FILE ]]; then
+  stamp=$(token_stamp)
+  token=$(tr -d '[:space:]' <"$TOKEN_FILE")
+fi
+[[ $token =~ ^[A-Za-z0-9._-]+$ ]] || token=""
+# A finished session is saved even without a usable token (say, while the file is being
+# rewritten); everything else needs one.
+[[ -n $token || ${1:-} == focus ]] || { echo "no-token"; exit 2; }
 # Which account a session, task or queued record belongs to: a short fingerprint of the token
 # (not the token). The widget binds each focus session and picked task to it, and records are
 # only ever sent with the token they belong to, so switching TickTick accounts can't send one
 # account's focus history or task ids to another.
-acct=$(printf '%s' "$token" | sha256sum | cut -c1-16)
+[[ -z $token ]] || acct=$(printf '%s' "$token" | sha256sum | cut -c1-16)
 export ACCT=$acct   # handed to jq through the environment, never as an argument
 
 if [[ ${1:-} == account ]]; then
-  echo "$acct"
+  # With the moment the token file last changed, so the widget can tell whether this token
+  # was already in place when its session started (if not, the session gets no account).
+  [[ -n $stamp && $(token_stamp) == "$stamp" ]] || { echo "changing"; exit 1; }
+  changed=0
+  while read -r st; do c=${st##*:}; c=${c/./}; ((10#$c > changed)) && changed=$((10#$c)); done <<<"$stamp"
+  # A change time in the future (the clock was stepped back) can't be placed: no account.
+  ((changed <= $(date +%s%3N) + 1000)) || { echo "changing"; exit 1; }
+  echo "$acct $changed"
   exit 0
 fi
 
 # Private scratch folder: XDG_RUNTIME_DIR, or the user's state folder (never the shared /tmp).
 scratch=${XDG_RUNTIME_DIR:-$HOME/.local/state/omarchy}
 mkdir -p "$scratch" || { echo "error"; exit 1; }
-# Scratch folders a killed helper (SIGKILL skips the EXIT trap) left behind still
-# hold a curl config with the token: remove this user's ones older than ten minutes.
-find "$scratch" -maxdepth 1 -type d -name 'pomodoro-ticktick.*' -user "$(id -u)" -mmin +10 \
-  -exec rm -rf {} + 2>/dev/null
+# Scratch folders a killed helper (SIGKILL skips the EXIT trap) left behind still hold a
+# curl config with the token. Each live helper holds a lock on its folder's .alive file, so
+# only folders nobody holds (older than a minute, so one being set up is left alone) go.
+for d in "$scratch"/pomodoro-ticktick.*/; do
+  [[ -d $d && -O $d && ! -L ${d%/} ]] || continue
+  [[ -n $(find "$d" -maxdepth 0 -mmin +1) ]] || continue
+  if [[ -e $d.alive ]]; then
+    flock -n "$d.alive" rm -rf "$d" 2>/dev/null
+  else
+    rm -rf "$d" 2>/dev/null
+  fi
+done
 work=$(mktemp -d "$scratch/pomodoro-ticktick.XXXXXX") || { echo "error"; exit 1; }
 trap 'rm -rf "$work"' EXIT
+exec 7>"$work/.alive" && flock -n 7 || { echo "error"; exit 1; }
 # Bash backs big here-strings with temporary files; keep those in the private folder too.
 export TMPDIR=$work
 
@@ -89,7 +122,7 @@ api() {
   curl -q -sS --max-time 15 --max-filesize "$MAX_BYTES" -D "$work/headers" -K "$config" "${data[@]}" \
     | head -c $((MAX_BYTES + 1)) >"$work/response"
   local rc=${PIPESTATUS[0]} size code
-  size=$(stat -c %s "$work/response")
+  size=$(stat -c %s "$work/response") && [[ -n $size ]] || return 1
   ((size <= MAX_BYTES)) || return 1
   ((rc == 0)) || return 1
   code=$(awk '/^HTTP\//{c=$2} END{print c}' "$work/headers")
@@ -129,17 +162,19 @@ slim_tasks() {
   cat "$work/tasks"
 }
 
-# post_focus RECORD -> 0 sent, 1 worth retrying later (network, 5xx, rate limit, timeout),
-# 2 refused for good (the record itself), 3 token refused.
+# post_focus RECORD -> 0 sent (any 2xx), 2 refused for good (400/413/422: the record
+# itself is unacceptable), 3 token refused (401/403), 1 everything else, kept and retried
+# later: network, timeouts, rate limits, 5xx, and 4xx answers about the endpoint rather
+# than the record (404, 405, 410...), so a moved API or a maintenance page can't wipe the
+# queue.
 post_focus() {
   local out code
   out=$(api POST /focus "$1") || return 1
   code=${out##*$'\n'}
   case $code in
-  200 | 201) return 0 ;;
+  2??) return 0 ;;
   401 | 403) return 3 ;;
-  408 | 409 | 425 | 429) return 1 ;;
-  4??) return 2 ;;
+  400 | 413 | 422) return 2 ;;
   *) return 1 ;;
   esac
 }
@@ -160,10 +195,14 @@ send_record() {
 #
 # Every finished session is appended (and flushed to disk) before anything is sent, then
 # the queue is sent oldest first, one record at a time, each removed from the file as soon
-# as TickTick has it. So a kill, a restart or a full disk at any point loses nothing and
-# resends at most the one record in flight. Sending stops at the first failure worth
-# retrying (network, rate limit), so an unreachable TickTick costs one try, not one per
-# queued record.
+# as TickTick has it. A record is only sent while the queue file can be rewritten (checked
+# just before each send), so a full or read-only disk stops sending instead of resending.
+# A kill, a restart or a full disk loses nothing; a record whose answer never arrived
+# (killed, timed out after TickTick took it) can be sent once more. Sending stops at the
+# first failure worth retrying (network, rate limit), so an unreachable TickTick costs one
+# try, not one per queued record, and after two records in a row are refused for good.
+# A record's id comes from its account and start time, so the same session saved twice
+# (two bars logging it) is kept once while it waits.
 #
 # Two locks: QUEUE.lock (fd 9) guards each read-modify-write of the file and is only held
 # for a moment; QUEUE.send (fd 8) lets one helper send at a time, so no record is posted
@@ -172,7 +211,11 @@ send_record() {
 QUEUE_MAX=1000
 QDIR=$(dirname "$QUEUE")
 
-sync_dir() { sync "$QDIR" 2>/dev/null || true; }
+# Flushes the queue folder, so a created, replaced or removed file's entry is on disk too.
+sync_dir() { sync "$QDIR" 2>/dev/null; }
+
+# Every wait for the file lock is bounded: a stuck holder makes this helper give up, not hang.
+lock_queue() { flock -w 10 9; }
 
 # rewrite_queue COMMAND...: the command reads the queue on stdin; only if it finishes cleanly
 # does its output, flushed to disk, replace the queue (and the folder is flushed). Any
@@ -180,72 +223,109 @@ sync_dir() { sync "$QDIR" 2>/dev/null || true; }
 rewrite_queue() {
   if ! "$@" <"$QUEUE" >"$QUEUE.tmp" || ! sync "$QUEUE.tmp"; then rm -f "$QUEUE.tmp"; return 1; fi
   if [[ -s $QUEUE.tmp ]]; then mv -f "$QUEUE.tmp" "$QUEUE" || { rm -f "$QUEUE.tmp"; return 1; }
-  else rm -f "$QUEUE.tmp" "$QUEUE"; fi
+  else rm -f "$QUEUE.tmp" "$QUEUE" || return 1; fi
   sync_dir
 }
 
 # queue_add RECORD ACCOUNT ID: append one line under the file lock; succeeds only once the
-# line is on disk. A failed append is cut back off, so it can't corrupt the next line.
+# line and the file's entry in its folder are on disk. A failed append (or flush) is cut
+# back off, so it can't corrupt the next line and isn't sent after "save-failed".
+evicted=0
 queue_add() {
-  local line size rc=0
+  local line size lines rc=0
   line=$(QA=$2 QI=$3 jq -c '{acct: $ENV.QA, id: $ENV.QI, record: .}' <<<"$1") && [[ -n $line ]] || return 1
-  flock 9
-  size=0; [[ -e $QUEUE ]] && size=$(stat -c %s "$QUEUE")
+  lock_queue || return 1
+  # Already saved (the same session logged twice): nothing to add.
+  if [[ -s $QUEUE ]] && grep -qF "\"id\":\"$3\"" "$QUEUE"; then flock -u 9; return 0; fi
+  size=0
+  if [[ -e $QUEUE ]]; then size=$(stat -c %s "$QUEUE") && [[ -n $size ]] || { flock -u 9; return 1; }; fi
   # An older version's interrupted write may have left a line without its newline.
   if ((size > 0)) && [[ -n $(tail -c 1 "$QUEUE") ]]; then line=$'\n'$line; fi
-  if printf '%s\n' "$line" >>"$QUEUE" && sync "$QUEUE" && [[ $(tail -n 1 "$QUEUE") == "${line#$'\n'}" ]]; then
-    sync_dir
-    # Over the cap, the oldest lines go (the record just added is the newest, so it stays).
-    if (($(wc -l <"$QUEUE") > QUEUE_MAX)); then rewrite_queue tail -n "$QUEUE_MAX"; fi
+  if printf '%s\n' "$line" >>"$QUEUE" && sync "$QUEUE" && [[ $(tail -n 1 "$QUEUE") == "${line#$'\n'}" ]] \
+    && sync_dir; then
+    # Over the cap the oldest lines go (the record just added is the newest, so it stays);
+    # a failed trim leaves the file longer, nothing lost.
+    lines=$(wc -l <"$QUEUE")
+    if ((lines > QUEUE_MAX)) && rewrite_queue tail -n "$QUEUE_MAX"; then evicted=$((lines - QUEUE_MAX)); fi
   else
-    truncate -s "$size" "$QUEUE" 2>/dev/null
-    rc=1
+    # Cut back to how it was, and make sure the cut is on disk; if not, it's unclear
+    # whether the record survives.
+    if truncate -s "$size" "$QUEUE" 2>/dev/null && sync "$QUEUE" 2>/dev/null; then rc=1; else rc=2; fi
   fi
   flock -u 9
   return $rc
 }
 
+# Ids TickTick already has (or refused for good) whose line couldn't be removed from the
+# queue (the disk filled up between the check and the removal). Kept in the scratch folder
+# (XDG_RUNTIME_DIR, memory, not the disk that just filled) and skipped until the queue can
+# be rewritten.
+SENT="$scratch/pomodoro-ticktick-sent"
+
 # next_record: under the file lock, tidy the queue (lines from older versions: a bare record
 # has no account and can never be sent, so it goes; one with an account but no id gets an
-# id) and print the oldest line for the current account, or nothing.
+# id; ids in QUEUE.sent go, and then that list is cleared) and print the oldest line for the
+# current account that isn't in the sent list or already handled in this run, or nothing.
+# Returns 2 when the queue can't be rewritten: then nothing is handed out, because a record
+# sent now might not be removable afterwards. 1 when the lock couldn't be had.
 next_record() {
-  local out
-  flock 9
+  local out="" rc=0
+  lock_queue || return 1
   if [[ -s $QUEUE ]]; then
-    NOW=$(date +%s%N) rewrite_queue jq -cR 'try fromjson catch null
+    { cat "$SENT" 2>/dev/null; printf '%s\n' $sent_ids $dropped_ids; } >"$work/skip"
+    local skip='(reduce ($skip | split("\n"))[] as $x ({}; .[$x] = true)) as $s'
+    if NOW=$(date +%s%N) rewrite_queue jq -cR --rawfile skip "$work/skip" "$skip"' | try fromjson catch null
         | select(type == "object" and (.acct | type) == "string" and (.record | type) == "object")
-        | if (.id | type) == "string" then . else .id = "old-\(input_line_number)-\($ENV.NOW)" end'
-    out=$(jq -cR 'try fromjson catch null | select(type == "object" and .acct == $ENV.ACCT)' <"$QUEUE" | head -n 1)
+        | if (.id | type) == "string" then . else .id = "old-\(input_line_number)-\($ENV.NOW)" end
+        | select($s[.id] | not)'; then
+      rm -f "$SENT"
+    else
+      rc=2
+    fi
+    ((rc)) || [[ ! -s $QUEUE ]] || out=$(jq -cR --rawfile skip "$work/skip" "$skip"' | try fromjson catch null
+        | select(type == "object" and .acct == $ENV.ACCT and (.id | type) == "string" and ($s[.id] | not))' \
+      <"$QUEUE" | head -n 1)
   fi
   flock -u 9
-  printf '%s' "${out:-}"
+  printf '%s' "$out"
+  return $rc
 }
 
-# drop_record ID: under the file lock, remove that line (sent, or refused for good).
-drop_record() {
-  flock 9
-  [[ -s $QUEUE ]] && RID=$1 rewrite_queue jq -cR 'try fromjson catch null | select(type == "object" and .id != $ENV.RID)'
+# forget_record ID: under the file lock, remove that line (sent, or refused for good); if the
+# queue can't be rewritten, note the id in QUEUE.sent instead. Fails only if neither worked.
+forget_record() {
+  local rc=0
+  lock_queue || return 1
+  if ! { [[ ! -s $QUEUE ]] || RID=$1 rewrite_queue jq -cR 'try fromjson catch null | select(type == "object" and .id != $ENV.RID)'; }; then
+    printf '%s\n' "$1" 2>/dev/null >>"$SENT" || rc=1
+  fi
   flock -u 9
+  return $rc
 }
 
 # send_queue: sends the current account's queued records, oldest first. Sets sent_ids,
-# dropped_ids, token_refused; stops at the first retryable failure, a refused token, or a
-# TERM/INT/HUP (bash runs the trap once the request in flight has finished, so that
-# record's outcome is still written down).
-sent_ids=" " dropped_ids=" " token_refused=0 stop=0
+# dropped_ids, token_refused, stuck; stops at the first retryable failure, a refused token,
+# a record that was sent but couldn't be marked as sent (so a broken disk can't turn into a
+# stream of repeats), or a TERM/INT/HUP (bash runs the trap once the request in flight has
+# finished, so that record's outcome is still written down). Each id is tried at most once
+# per run, whatever the file says.
+sent_ids=" " dropped_ids=" " token_refused=0 stuck=0 stop=0
 send_queue() {
-  local line id record status
+  local line id record status refused=0 got
   trap 'stop=1' TERM INT HUP
   while ((!stop)); do
-    line=$(next_record)
+    line=$(next_record); got=$?
+    ((got == 2)) && stuck=1
     [[ -n $line ]] || break
     id=$(jq -r '.id' <<<"$line")
     record=$(jq -c '.record' <<<"$line")
     send_record "$record"
     status=$?
     case $status in
-    0) drop_record "$id"; sent_ids+="$id " ;;
-    2) drop_record "$id"; dropped_ids+="$id " ;;
+    0) refused=0; sent_ids+="$id "; forget_record "$id" || { stuck=1; break; } ;;
+    2) dropped_ids+="$id "; forget_record "$id" || { stuck=1; break; }
+       # Two refusals in a row look like TickTick changed, not like bad records: keep the rest.
+       ((++refused < 2)) || break ;;
     3) token_refused=1; break ;;
     *) break ;;
     esac
@@ -273,19 +353,30 @@ focus)
   # A session with no account (started before the token was set, its account never
   # confirmed, or from an older version) is never sent: there's no telling whose time it is.
   [[ $owner =~ ^[0-9a-f]{16}$ ]] || { echo "no-account"; exit 1; }
-  mkdir -p "$QDIR" || { echo "save-failed"; exit 1; }
+  if [[ ! -d $QDIR ]]; then
+    mkdir -p "$QDIR" && sync "$(dirname "$QDIR")" 2>/dev/null || { echo "save-failed"; exit 1; }
+  fi
   exec 9>>"$QUEUE.lock" 8>>"$QUEUE.send" || { echo "save-failed"; exit 1; }
-  id=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
+  # The same session (account and start) always gets the same id, so saving it twice keeps one.
+  start=$(jq -r '.startTime // "" | tostring' <<<"$record")
+  if [[ -n $start ]]; then id=$(printf '%s %s' "$owner" "$start" | sha256sum | cut -c1-16)
+  else id=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n'); fi
   # Saved before anything else: from here on, nothing short of losing the disk loses it.
-  queue_add "$record" "$owner" "$id" || { echo "save-failed"; exit 1; }
+  queue_add "$record" "$owner" "$id"
+  case $? in 0) ;; 2) echo "save-unsure"; exit 1 ;; *) echo "save-failed"; exit 1 ;; esac
+  ev=""; ((evicted > 0)) && ev=" evicted:$evicted"
+  # No usable token right now: kept, sent once there is one.
+  [[ -n $acct ]] || { echo "no-token$ev"; exit 1; }
   # Started under another token: kept for that account, sent only once it's back.
-  [[ $owner == "$acct" ]] || { echo "other-account"; exit 1; }
-  # Another helper still sending (one left over from a restart) will take this record too.
-  flock -w 20 8 || { echo "queued"; exit 0; }
+  [[ $owner == "$acct" ]] || { echo "other-account$ev"; exit 1; }
+  # Another helper is still sending (one left over from a restart, or the previous
+  # session's): it takes this record too, or the next session does.
+  flock -w 20 8 || { echo "saved$ev"; exit 0; }
   send_queue
   others=0
   for d in $dropped_ids; do [[ $d == "$id" ]] || others=$((others + 1)); done
-  extra=""; ((others > 0)) && extra=" dropped:$others"
+  extra=$ev; ((others > 0)) && extra+=" dropped:$others"
+  ((stuck)) && extra+=" stuck"
   if [[ $sent_ids == *" $id "* ]]; then echo "ok$extra"
   elif [[ $dropped_ids == *" $id "* ]]; then echo "rejected$extra"; exit 1
   elif ((token_refused)); then echo "auth$extra"; exit 1
@@ -300,7 +391,7 @@ complete)
   # A task picked under another token (or by an older version) belongs to another account.
   [[ $owner == "$acct" ]] || { echo "other-account"; exit 1; }
   out=$(api POST "/project/$project/task/$task/complete") || { echo "error"; exit 1; }
-  [[ ${out##*$'\n'} =~ ^20[01]$ ]] || { echo "error"; exit 1; }
+  [[ ${out##*$'\n'} =~ ^2[0-9][0-9]$ ]] || { echo "error"; exit 1; }
   echo "ok"
   ;;
 *)
