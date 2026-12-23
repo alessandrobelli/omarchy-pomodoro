@@ -35,8 +35,8 @@ session to TickTick.
 ## Requirements
 
 Omarchy with the Quickshell-based `omarchy-shell`, plus `mpv`, `yt-dlp`,
-`jq`, `curl`, `python3` and PipeWire's `pw-play`, `pw-record` and `pw-link`. All of them ship with
-Omarchy or are available in the Arch repositories.
+`jq`, `curl`, `python3`, `stdbuf` (coreutils) and PipeWire's `pw-play`, `pw-record` and
+`pw-link`. All of them ship with Omarchy or are available in the Arch repositories.
 
 ## Install
 

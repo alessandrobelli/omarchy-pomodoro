@@ -357,7 +357,9 @@ Panel {
       property string request: ""
       property bool answered: false
       property bool ended: false
-      command: [root.ticktickScript, "focus"]
+      // Run one step away from the shell: a panel that goes away (monitor unplugged,
+      // shell restarted) kills only the wrapper, and the helper still saves the session.
+      command: ["sh", "-c", '"$0" focus <&0 & wait', root.ticktickScript]
       stdinEnabled: true
       onStarted: {
         write(request + "\n")
@@ -757,11 +759,15 @@ Panel {
 
   property bool stateRestored: false
   property string lastStateText: ""
+  // Goes up with every save, so a copy can tell an older snapshot from a newer one.
+  property double rev: 0
 
   function saveState() {
+    rev = Math.max(rev + 1, Date.now())
     lastStateText = JSON.stringify({
       phase: phase,
       phaseId: phaseId,
+      rev: rev,
       running: running,
       endsAt: endsAt,
       remainingMs: remainingMs,
@@ -775,12 +781,21 @@ Panel {
   }
 
   // A lookup started on a bar that went away (monitor unplugged) never answers; the
-  // owner asks again, still only for this segment.
+  // owner asks again, still only for this segment. It first gives the other bar time to
+  // answer: asking at once would save this copy's state over a pause made there meanwhile.
   function adoptPendingAccount() {
-    if (!isOwner || focusAccount !== "pending") return
-    // A lookup still running answers for an older segment and asks again when it exits.
-    accountFor = focusStartedAt
-    if (!accountProc.running) accountProc.running = true
+    if (isOwner && focusAccount === "pending" && !adoptTimer.running) adoptTimer.start()
+  }
+
+  Timer {
+    id: adoptTimer
+    interval: 3000
+    onTriggered: {
+      if (!root.isOwner || root.focusAccount !== "pending") return
+      // A lookup still running answers for an older segment and asks again when it exits.
+      root.accountFor = root.focusStartedAt
+      if (!accountProc.running) accountProc.running = true
+    }
   }
 
   // A session restored after a restart keeps its account; one whose lookup never
@@ -805,6 +820,11 @@ Panel {
       if (isOwner) saveState()
       return
     }
+    // Two quick saves: the first one can still be read back after the second was made.
+    // Applying it would undo the second here while the file says otherwise.
+    var savedRev = Number(saved.rev) || 0
+    if (!first && savedRev < rev) return
+    rev = Math.max(rev, savedRev)
     // Another copy has written newer state, so it dealt with the expired focus.
     if (!first) expiredFocus = null
     var active = saved.phase === "focus" || saved.phase === "break"
@@ -910,7 +930,12 @@ Panel {
   property int musicFailures: 0
 
   onMusicShouldPlayChanged: syncMusic()
-  onChannelUrlChanged: if (mpvProc.running) restartMusic()
+  onChannelUrlChanged: {
+    // Another channel gets a fresh start, also after the last one was given up on.
+    musicFailures = 0
+    if (mpvProc.running) restartMusic()
+    else Qt.callLater(syncMusic)
+  }
 
   function syncMusic() {
     if (musicShouldPlay && !mpvProc.running) startMusic()
@@ -919,8 +944,10 @@ Panel {
 
   // Runs before mpv, then becomes it: an mpv left playing by a shell that
   // crashed still listens on the socket, so it's told to quit first instead
-  // of playing alongside the new one.
-  readonly property string quitOldMpv: "import os,socket,sys,time\n"
+  // of playing alongside the new one. PR_SET_PDEATHSIG (1) lasts into mpv: it gets
+  // SIGTERM when the shell dies, so music never plays on without its timer.
+  readonly property string quitOldMpv: "import ctypes,os,socket,sys,time\n"
+    + "ctypes.CDLL(None).prctl(1,15)\n"
     + "try:\n"
     + "    s=socket.socket(socket.AF_UNIX)\n"
     + "    s.settimeout(1)\n"
@@ -997,7 +1024,12 @@ Panel {
   Process {
     id: mpvProc
     onExited: function(exitCode) {
-      if (root.musicStopping || !root.musicShouldPlay) return
+      if (root.musicStopping) {
+        // Resumed while the old mpv was still on its way out: start again now.
+        if (!restartTimer.running) Qt.callLater(root.syncMusic)
+        return
+      }
+      if (!root.musicShouldPlay) return
       // The stream dropped or never started; retry a couple of times.
       root.musicFailures += 1
       if (root.musicFailures <= 2) {
@@ -1303,28 +1335,41 @@ Panel {
     property var shown: []
     property var peaks: []
     property var holds: []
+    property real lastFrame: 0
+    property string drawn: ""
 
     implicitHeight: Style.space(30)
 
     onLevelsChanged: {
-      var nextShown = [], nextPeaks = [], nextHolds = []
+      // Speeds are per second, so the motion is the same at any frame rate.
+      var now = Date.now()
+      var elapsed = Math.max(0, Math.min(0.1, (now - lastFrame) / 1000))
+      lastFrame = now
+      var rows = Math.floor(height / 3)
+      var nextShown = [], nextPeaks = [], nextHolds = [], picture = ""
       for (var i = 0; i < bands; i++) {
         var level = (levels[i] || 0) / 100
         // Bars jump up at once and fall back gradually.
-        var bar = levels.length ? Math.max(level, (shown[i] || 0) - 0.09) : 0
+        var bar = levels.length ? Math.max(level, (shown[i] || 0) - 2.6 * elapsed) : 0
         var peak = peaks[i] || 0
         var hold = holds[i] || 0
-        if (bar >= peak) { peak = bar; hold = 10 }
-        else if (hold > 0) hold -= 1
-        else peak = Math.max(bar, peak - 0.04)
+        if (bar >= peak) { peak = bar; hold = 0.45 }
+        else if (hold > 0) hold -= elapsed
+        else peak = Math.max(bar, peak - 0.9 * elapsed)
+        if (!levels.length) peak = 0
         nextShown.push(bar)
-        nextPeaks.push(levels.length ? peak : 0)
+        nextPeaks.push(peak)
         nextHolds.push(hold)
+        picture += Math.round(bar * rows) + "," + Math.round(peak * rows) + " "
       }
       shown = nextShown
       peaks = nextPeaks
       holds = nextHolds
-      requestPaint()
+      // Most small changes don't light or clear a segment.
+      if (picture !== drawn) {
+        drawn = picture
+        requestPaint()
+      }
     }
 
     onWidthChanged: requestPaint()
@@ -1593,7 +1638,8 @@ Panel {
                 width: parent.width * root.progress
                 height: parent.height
                 color: root.skin.accent
-                Behavior on width { NumberAnimation { duration: 250 } }
+                // No animation: it would restart on every tick, so the shell would redraw
+                // 60 times a second for a bar that moves a pixel every few seconds.
               }
             }
 

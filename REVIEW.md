@@ -1,7 +1,7 @@
 # Review checklist
 
 Run through this before every push. Each item is a mistake this plugin has already
-shipped once and had to fix (versions 1.4.1 to 1.4.8). When one item turns up a
+shipped once and had to fix (versions 1.4.1 to 1.5.0). When one item turns up a
 problem, look for the same problem in every other place of the same kind in the same
 release: every other file read, every other `jq` call, every other process.
 
@@ -40,6 +40,24 @@ release: every other file read, every other `jq` call, every other process.
 - Can a restart, a kill or a second bar replay something that was already done (a
   request file, a finished focus, a queued record)?
 - Is every wait bounded (locks, network, child processes)?
+
+## Several bars, quick clicks and sudden exits
+
+- Can an older snapshot of the state file, read back late, undo a newer change? Every
+  save raises `rev`, and lower ones are ignored.
+- Does an automatic save (a lookup answering) write this copy's state over a change made
+  on another bar a moment before?
+- What happens if the panel is destroyed or the shell killed right after this line? A
+  child process that has to finish must not be a direct child of the shell; one that has
+  to stop (mpv, `pw-record`) needs `PR_SET_PDEATHSIG`.
+- Is something started while its previous run is still ending, and does it then start?
+- Is anything remembered by a number the system reuses (PipeWire ids, pids)?
+
+## Work done all the time
+
+- Does an animation or `Behavior` follow a value that a timer changes? It then never
+  stops, and the shell redraws at 60 frames a second, also with the panel closed.
+- Does every poll slow down when there is nothing to find?
 
 ## Accounts
 
