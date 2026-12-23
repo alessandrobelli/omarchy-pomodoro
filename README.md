@@ -22,6 +22,13 @@ session to TickTick.
 - **Audio meter**: a Winamp-style spectrum of the music while the panel is
   open, which you can turn off in the settings. It listens to the plugin's own
   player only, never the microphone.
+- **Long breaks**: every fourth session ends in a 20-minute break. Dots at the
+  top show where you are; both numbers are under **Length**, and "Never" turns
+  long breaks off.
+- **Five more minutes**: **+5 min** adds time to the focus or break that's on,
+  and the panel always says when it ends.
+- **Today**: sessions and time focused today, with an optional daily goal. It
+  stays when you reset the timer. A focus of less than a minute doesn't count.
 - **Breaks**: configurable break length, optional auto-start of the next
   focus, and music that stops during breaks and reconnects to the live edge
   of the stream when focus resumes.
@@ -74,6 +81,8 @@ rm -rf "${XDG_RUNTIME_DIR:-$HOME/.local/state/omarchy}"/{alessandrobelli-pomodor
 |---|---|
 | Bar icon, left click | Open or close the panel |
 | Bar icon, right click | Start or pause without opening the panel |
+| Bar icon, scroll | Change the music's volume while it plays |
+| Bar icon, hover | See when it ends and the current task |
 | Panel, `Space` | Start or pause |
 | Panel, `Esc` | Back from settings, or close |
 
@@ -83,7 +92,7 @@ under **Channels** in the settings (the gear).
 Scriptable through the shell's IPC, for example from a Hyprland keybinding:
 
 ```bash
-omarchy-shell alessandrobelli.pomodoro startOrPause   # also: open, toggle, skip, reset, pickTask, doneNext, switchTask, restartMusic
+omarchy-shell alessandrobelli.pomodoro startOrPause   # also: open, toggle, skip, extend, reset, pickTask, doneNext, switchTask, restartMusic
 ```
 
 ## TickTick logging
@@ -162,7 +171,7 @@ requests.
 | What | Where |
 |---|---|
 | Settings, including the picked task (its title, project and ids) and music links | This widget's entry in `~/.config/omarchy/shell.json`; leave it out if you publish your dotfiles |
-| Timer state | `~/.local/state/omarchy/pomodoro.json` |
+| Timer state, and today's sessions and time | `~/.local/state/omarchy/pomodoro.json` |
 | Owner lock, requests between bars, mpv socket | `$XDG_RUNTIME_DIR/alessandrobelli-pomodoro/` (mode 0700; `~/.local/state/omarchy/alessandrobelli-pomodoro/` without `XDG_RUNTIME_DIR`) |
 | TickTick token | `~/.config/omarchy/ticktick-token` |
 | Unsent TickTick sessions | `~/.local/state/omarchy/pomodoro-ticktick-queue.jsonl` (plus `.lock` and `.send` lock files) |

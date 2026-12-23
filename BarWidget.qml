@@ -73,7 +73,16 @@ BarWidget {
     text: root.barText
     dimmed: panelLoader.item ? panelLoader.item.paused : false
     fixedWidth: root.vertical || !root.showsTime ? -1 : Math.ceil(countdownSlot.advanceWidth + scaledHorizontalMargin * 2)
-    tooltipText: ""
+    tooltipText: panelLoader.item ? panelLoader.item.barTooltip : ""
+
+    // A wheel notch is 120; a touchpad sends many small steps that add up to one.
+    property int wheelLeft: 0
+    onWheelMoved: function(delta) {
+      wheelLeft += delta
+      var steps = wheelLeft > 0 ? Math.floor(wheelLeft / 120) : Math.ceil(wheelLeft / 120)
+      wheelLeft -= steps * 120
+      if (steps !== 0 && panelLoader.item) panelLoader.item.scrollVolume(steps)
+    }
 
     onPressed: function(b) {
       var panel = panelLoader.item

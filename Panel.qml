@@ -124,8 +124,13 @@ Panel {
   readonly property string channelUrl: pref("channel", channels.length > 0 ? channels[0].url : "")
   readonly property int focusMinutes: clampInt(pref("focusMinutes", 25), 1, 600, 25)
   readonly property int breakMinutes: clampInt(pref("breakMinutes", 5), 1, 120, 5)
+  // Every so many finished sessions the break is a long one; 0 turns that off.
+  readonly property int longBreakMinutes: clampInt(pref("longBreakMinutes", 20), 1, 120, 20)
+  readonly property int longBreakEvery: clampInt(pref("longBreakEvery", 4), 0, 12, 4)
+  readonly property int dailyGoal: clampInt(pref("dailyGoal", 0), 0, 30, 0)   // sessions; 0 is no goal
   readonly property bool stopMusicOnBreak: pref("stopMusicOnBreak", true) === true
   readonly property bool autoContinue: pref("autoContinue", true) === true
+  readonly property bool clock24: pref("clock24", true) === true
   readonly property bool chime: pref("chime", true) === true
   readonly property bool ticktickLogging: pref("ticktick", true) === true
   // { id, projectId, title, project, acct } or null; acct is the account it was picked under.
@@ -149,6 +154,16 @@ Panel {
   property double endsAt: 0
   property double remainingMs: 0
   property int sessionsDone: 0
+  // How long the phase was set to last when it started, plus any time added since;
+  // a length changed in the settings only counts from the next one.
+  property double phaseMs: 0
+  property bool longBreak: false
+  property double switchedMs: 0    // focused in this session before the last task switch
+  property int cycleDone: 0        // sessions finished since the last long break
+  // What was finished on dayKey. Reset leaves it alone.
+  property string dayKey: ""
+  property int daySessions: 0
+  property double dayMs: 0
   property double nowMs: Date.now()
   // For the TickTick focus record: when this focus began and how long it sat paused.
   property double focusStartedAt: 0
@@ -159,13 +174,15 @@ Panel {
   property double phaseId: 0
 
   readonly property bool paused: phase !== "idle" && !running
-  readonly property double phaseTotalMs: (phase === "break" ? breakMinutes : focusMinutes) * 60000
+  readonly property double phaseTotalMs: phase !== "idle" && phaseMs > 0 ? phaseMs
+    : (phase === "break" ? breakMinutes : focusMinutes) * 60000
   readonly property double leftMs: phase === "idle" ? focusMinutes * 60000 : (running ? Math.max(0, endsAt - nowMs) : remainingMs)
   readonly property real progress: phase === "idle" || phaseTotalMs <= 0 ? 0 : Math.min(1, 1 - leftMs / phaseTotalMs)
   readonly property string timeText: formatTime(leftMs)
 
   readonly property string phaseIcon: phase === "break" ? "󰅶" : (paused ? "󰏤" : "󰔛")
-  readonly property string barLabel: phase === "idle" ? "󰔛" : phaseIcon + " " + timeText
+  readonly property string barLabel: scrolledVolume >= 0 ? "󰕾 " + scrolledVolume + "%"
+    : phase === "idle" ? "󰔛" : phaseIcon + " " + timeText
 
   // Buttons don't elide, so long labels are cut to fit the column.
   function fit(text, max) {
@@ -181,7 +198,7 @@ Panel {
   }
 
   function beginPhase(next) {
-    var minutes = next === "break" ? breakMinutes : focusMinutes
+    var minutes = next === "break" ? (longBreak ? longBreakMinutes : breakMinutes) : focusMinutes
     if (next === "focus") {
       focusStartedAt = Date.now()
       pauseMs = 0
@@ -192,7 +209,9 @@ Panel {
     // A new phase starts unpaused; a pause left over from a skipped phase
     // would otherwise count as paused time in the next focus record.
     pausedAt = 0
-    remainingMs = minutes * 60000
+    phaseMs = minutes * 60000
+    switchedMs = 0
+    remainingMs = phaseMs
     endsAt = Date.now() + remainingMs
     nowMs = Date.now()
     running = true
@@ -230,11 +249,64 @@ Panel {
     running = false
     remainingMs = 0
     sessionsDone = 0
+    phaseMs = 0
+    switchedMs = 0
+    longBreak = false
+    cycleDone = 0
     focusStartedAt = 0
     focusAccount = ""
     pauseMs = 0
     pausedAt = 0
     saveState()
+  }
+
+  // More time for the phase that's on, running or paused.
+  function extend() {
+    if (phase === "idle") return
+    var added = Math.min(5 * 60000, 600 * 60000 - phaseTotalMs)
+    if (added <= 0) return
+    phaseMs = phaseTotalMs + added
+    remainingMs += added
+    endsAt += added
+    nowMs = Date.now()
+    saveState()
+  }
+
+  // ---- Today: sessions and time focused, kept with the timer state.
+
+  function dayOf(ms) {
+    var d = new Date(ms)
+    function pad(n) { return (n < 10 ? "0" : "") + n }
+    return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate())
+  }
+
+  readonly property bool dayIsToday: dayKey !== "" && dayKey === dayOf(nowMs)
+  readonly property int todaySessions: dayIsToday ? daySessions : 0
+  readonly property double todayMs: dayIsToday ? dayMs : 0
+
+  // Start, paused time and time really focused, up to endMs.
+  // s holds focusStartedAt, pauseMs and pausedAt (the live timer or a saved one).
+  function focusSpan(endMs, s) {
+    var paused = s.pauseMs + (s.pausedAt > 0 ? endMs - s.pausedAt : 0)
+    // Sessions from before logging existed have no start; work it back from the clock.
+    var start = s.focusStartedAt > 0 ? s.focusStartedAt : endMs - (phaseTotalMs - leftMs) - paused
+    return { start: start, paused: paused, active: endMs - start - paused }
+  }
+
+  // Counts a finished focus, with the parts before any task switch, towards the day it
+  // ended on. As with TickTick, less than a minute is nothing.
+  function countFocus(endMs, s) {
+    var active = focusSpan(endMs, s).active + s.switchedMs
+    if (active < 60000) return false
+    var day = dayOf(endMs)
+    if (day !== dayKey) {
+      dayKey = day
+      daySessions = 0
+      dayMs = 0
+    }
+    dayMs += active
+    daySessions += 1
+    return true
   }
 
   // ---- TickTick: log each finished focus as a pomodoro record.
@@ -307,18 +379,15 @@ Panel {
     // while the token file is missing or being rewritten. Without a token and without an
     // account, TickTick simply isn't set up.
     if (!hasToken && !/^[0-9a-f]{16}$/.test(acct)) return
-    var paused = s.pauseMs + (s.pausedAt > 0 ? endMs - s.pausedAt : 0)
-    // Sessions from before logging existed have no start; work it back from the clock.
-    var start = s.focusStartedAt > 0 ? s.focusStartedAt : endMs - (phaseTotalMs - leftMs) - paused
-    var activeMs = endMs - start - paused
+    var span = focusSpan(endMs, s)
     // A skip in the first minute isn't worth a record.
-    if (activeMs < 60000) return
+    if (span.active < 60000) return
     var record = {
       type: 0,
-      startTime: ticktickTime(start),
+      startTime: ticktickTime(span.start),
       endTime: ticktickTime(endMs),
-      duration: Math.round(activeMs / 1000),
-      pauseDuration: Math.round(paused / 1000)
+      duration: Math.round(span.active / 1000),
+      pauseDuration: Math.round(span.paused / 1000)
     }
     // A task from another account isn't attached: its id means nothing there.
     if (t && t.id && t.acct && t.acct === acct) record.taskId = t.id
@@ -500,6 +569,7 @@ Panel {
     if (phase === "focus" && focusStartedAt > 0 && forPhase === phaseId) {
       var now = Date.now()
       logFocus(now, t)
+      switchedMs += focusSpan(now, root).active
       focusStartedAt = now
       pauseMs = 0
       bindFocusAccount()
@@ -599,11 +669,20 @@ Panel {
     if (phase === "focus") {
       // After a suspend the timer fires late; count the focus up to its planned
       // end, not the hours the laptop was asleep.
-      logFocus(running ? Math.min(Date.now(), endsAt) : Date.now())
+      var end = running ? Math.min(Date.now(), endsAt) : Date.now()
+      logFocus(end)
+      var goalBefore = dayKey === dayOf(end) ? daySessions : 0
+      var counted = countFocus(end, root)
+      if (counted) cycleDone += 1
       sessionsDone += 1
-      notify("󰅶", "Focus done", "Take a " + breakMinutes + " minute break.")
+      longBreak = counted && longBreakEvery > 0 && cycleDone >= longBreakEvery
+      var reached = dailyGoal > 0 && goalBefore < dailyGoal && counted && daySessions >= dailyGoal
+      notify("󰅶", reached ? "Daily goal reached" : "Focus done",
+        longBreak ? "Take a long break: " + longBreakMinutes + " minutes." : "Take a " + breakMinutes + " minute break.")
       beginPhase("break")
     } else if (phase === "break") {
+      if (longBreak) cycleDone = 0
+      longBreak = false
       if (autoContinue) {
         notify("󰔛", "Break over", "Back to focus for " + focusMinutes + " minutes.")
         beginPhase("focus")
@@ -612,7 +691,9 @@ Panel {
         phase = "focus"
         phaseId = Date.now()
         running = false
-        remainingMs = focusMinutes * 60000
+        phaseMs = focusMinutes * 60000
+        switchedMs = 0
+        remainingMs = phaseMs
         focusStartedAt = 0
         focusAccount = ""
         pauseMs = 0
@@ -772,6 +853,11 @@ Panel {
       endsAt: endsAt,
       remainingMs: remainingMs,
       sessionsDone: sessionsDone,
+      phaseMs: phaseMs,
+      switchedMs: switchedMs,
+      longBreak: longBreak,
+      cycleDone: cycleDone,
+      day: { date: dayKey, sessions: daySessions, ms: dayMs },
       focusStartedAt: focusStartedAt,
       focusAccount: focusAccount,
       pauseMs: pauseMs,
@@ -827,6 +913,12 @@ Panel {
     rev = Math.max(rev, savedRev)
     // Another copy has written newer state, so it dealt with the expired focus.
     if (!first) expiredFocus = null
+    var day = saved.day
+    if (day && /^\d{4}-\d\d-\d\d$/.test(day.date)) {
+      dayKey = day.date
+      daySessions = Math.max(0, Math.floor(Number(day.sessions) || 0))
+      dayMs = Math.max(0, Number(day.ms) || 0)
+    }
     var active = saved.phase === "focus" || saved.phase === "break"
     if (first && !active) return
     sessionsDone = saved.sessionsDone || 0
@@ -835,12 +927,20 @@ Panel {
     if (first && saved.running && saved.endsAt <= Date.now()) {
       if (saved.phase === "focus" && saved.focusStartedAt > 0) {
         expiredFocus = { endsAt: saved.endsAt, focusStartedAt: saved.focusStartedAt,
-          focusAccount: restoredAccount(saved), pauseMs: saved.pauseMs || 0, pausedAt: 0 }
+          focusAccount: restoredAccount(saved), pauseMs: saved.pauseMs || 0, pausedAt: 0,
+          switchedMs: Math.max(0, Number(saved.switchedMs) || 0) }
+        // Added to the day as it was saved, before this focus ended. Until this copy (or
+        // another) saves, a restart starts from that same day again, so it counts once.
+        countFocus(saved.endsAt, expiredFocus)
         logExpiredFocus()
       }
       return
     }
     phaseId = saved.phaseId || 0
+    phaseMs = Math.max(0, Number(saved.phaseMs) || 0)
+    switchedMs = Math.max(0, Number(saved.switchedMs) || 0)
+    longBreak = saved.longBreak === true && saved.phase === "break"
+    cycleDone = Math.max(0, Math.floor(Number(saved.cycleDone) || 0))
     // Another copy's pending lookup is still running there; after a restart it isn't.
     // A late snapshot saying "pending" never replaces an account already confirmed for
     // the same segment.
@@ -1045,6 +1145,26 @@ Panel {
 
   Process { id: volumeProc }
 
+  // Scrolling over the bar icon: heard at once, saved when the wheel rests.
+  property int scrolledVolume: -1
+
+  function scrollVolume(steps) {
+    if (!musicWanted) return
+    var from = scrolledVolume >= 0 ? scrolledVolume : volume
+    scrolledVolume = Math.max(0, Math.min(100, from + steps * 5))
+    applyVolume(scrolledVolume)
+    volumeRest.restart()
+  }
+
+  Timer {
+    id: volumeRest
+    interval: 1000
+    onTriggered: {
+      if (root.scrolledVolume >= 0) root.saveSettings({ volume: root.scrolledVolume })
+      root.scrolledVolume = -1
+    }
+  }
+
   Timer {
     id: retryTimer
     interval: 5000
@@ -1121,6 +1241,7 @@ Panel {
     function startOrPause(): void { root.startOrPause() }
     function reset(): void { root.reset() }
     function skip(): void { root.skip() }
+    function extend(): void { root.extend() }
     function pickTask(): void { root.openFromHotkey(); root.openPicker() }
     function doneNext(): void { root.openFromHotkey(); root.switchTask(true) }
     function switchTask(): void { root.openFromHotkey(); root.switchTask(false) }
@@ -1149,10 +1270,50 @@ Panel {
     readonly property string font: root.fontFamily
     readonly property int gutter: Style.space(10)
   }
-  readonly property bool typing: customField.activeFocus || breakField.activeFocus || nameField.activeFocus || urlField.activeFocus || taskSearchField.activeFocus
+  // 24-hour like Omarchy's own clock, unless the settings say otherwise.
+  function clockText(ms) {
+    return Qt.formatTime(new Date(ms), clock24 ? "HH:mm" : "h:mm AP")
+  }
+
+  function lengthText(ms) {
+    var minutes = Math.floor(ms / 60000)
+    var h = Math.floor(minutes / 60)
+    return h === 0 ? minutes + " min" : h + " h" + (minutes % 60 > 0 ? " " + (minutes % 60) + " min" : "")
+  }
+
+  readonly property string endText: phase === "idle" ? "Ends at " + clockText(nowMs + leftMs) + " if you start now"
+    : paused ? "Ends at " + clockText(nowMs + leftMs) + " if you resume now"
+    : "Ends at " + clockText(endsAt)
+  readonly property string todayText: todaySessions
+    + (dailyGoal > 0 ? " of " + dailyGoal : "") + (dailyGoal === 0 && todaySessions === 1 ? " session" : " sessions")
+    + (todayMs > 0 ? " · " + lengthText(todayMs) : "")
+
+  // The bar's tooltip decides by itself whether text is markup, and task titles come
+  // from outside, so no tag can be left to start.
+  readonly property string barTooltip: {
+    if (opened) return ""
+    if (phase === "idle") return "Right click to focus for " + focusMinutes + " min"
+    var lines = [(phase === "focus" ? "Focus" : longBreak ? "Long break" : "Break")
+      + (paused ? ", paused" : ", ends at " + clockText(endsAt))]
+    if (phase === "focus" && task && task.title) lines.push(fit(String(task.title).replace(/</g, "‹").replace(/\s+/g, " "), 60))
+    if (musicWanted) lines.push("Scroll for volume: " + (scrolledVolume >= 0 ? scrolledVolume : volume) + "%")
+    return lines.join("\n")
+  }
+
+  // The times above follow the clock while the timer itself stands still.
+  Timer {
+    interval: 10000
+    repeat: true
+    running: root.opened && !root.running
+    triggeredOnStart: true
+    onTriggered: root.nowMs = Date.now()
+  }
+
+  readonly property bool typing: customField.activeFocus || breakStepper.typing || longBreakStepper.typing
+    || longEveryStepper.typing || goalStepper.typing || nameField.activeFocus || urlField.activeFocus || taskSearchField.activeFocus
 
   property string view: "main"      // main | settings
-  property string openSection: ""   // "", "task", "length", "music"; one at a time
+  property string openSection: ""   // "", "task", "today", "length", "music"; one at a time
 
   readonly property bool tasksEnabled: hasToken && ticktickLogging
   readonly property bool streamSelected: channels.some(function(c) { return c.url === channelUrl })
@@ -1278,6 +1439,59 @@ Panel {
           onClicked: aSegments.picked(String(modelData.value))
         }
       }
+    }
+  }
+
+  // A number with a button on each side; zeroText names what 0 means.
+  component AStepper: Row {
+    id: aStepper
+    property QtObject skin
+    property int value: 0
+    property int from: 1
+    property int to: 120
+    property string zeroText: "0"
+    readonly property bool typing: aStepperField.activeFocus
+    signal picked(int value)
+    signal finished()
+
+    spacing: Style.space(4)
+
+    AButton {
+      width: Style.space(48)
+      skin: aStepper.skin
+      filled: true
+      iconText: "󰍴"
+      enabled: aStepper.value > aStepper.from
+      onClicked: aStepper.picked(aStepper.value - 1)
+    }
+    AField {
+      id: aStepperField
+      width: aStepper.width - Style.space(96) - aStepper.spacing * 2
+      skin: aStepper.skin
+      horizontalAlignment: TextInput.AlignHCenter
+      validator: IntValidator { bottom: aStepper.from; top: aStepper.to }
+      onActiveFocusChanged: if (activeFocus) {
+        text = String(aStepper.value)
+        selectAll()
+      }
+      onAccepted: {
+        aStepper.picked(parseInt(text, 10))
+        aStepper.finished()
+      }
+      Keys.onEscapePressed: aStepper.finished()
+      // Typing replaces text, so follow the setting only while not typing.
+      Binding on text {
+        when: !aStepperField.activeFocus
+        value: aStepper.value === 0 ? aStepper.zeroText : String(aStepper.value)
+      }
+    }
+    AButton {
+      width: Style.space(48)
+      skin: aStepper.skin
+      filled: true
+      iconText: "󰐕"
+      enabled: aStepper.value < aStepper.to
+      onClicked: aStepper.picked(aStepper.value + 1)
     }
   }
 
@@ -1584,8 +1798,33 @@ Panel {
               font.pixelSize: Math.round(Style.font.caption * 0.9)
               text: root.view === "settings" ? "Settings"
                 : root.phase === "idle" ? "Ready"
-                : (root.phase === "break" ? "Break" : "Focus · session " + (root.sessionsDone + 1))
+                : (root.phase === "break" ? (root.longBreak ? "Long break" : "Break")
+                    : "Focus" + (cycleDots.visible ? "" : " · session " + (root.sessionsDone + 1)))
                   + (root.paused ? " · paused" : "")
+            }
+
+            // The way to the long break: done, the one that's on, still to come.
+            Row {
+              id: cycleDots
+              anchors.centerIn: parent
+              spacing: Style.space(6)
+              visible: root.view === "main" && root.phase !== "idle" && root.longBreakEvery > 1
+
+              Repeater {
+                model: cycleDots.visible ? root.longBreakEvery : 0
+
+                Rectangle {
+                  required property int index
+                  readonly property bool done: index < root.cycleDone
+                  readonly property bool current: root.phase === "focus" && index === root.cycleDone
+                  width: Style.space(7)
+                  height: width
+                  radius: width / 2
+                  color: done ? root.skin.accent : current ? "transparent" : root.skin.raised
+                  border.width: current ? Math.max(1, Style.space(2)) : 0
+                  border.color: root.skin.accent
+                }
+              }
             }
 
             AButton {
@@ -1622,6 +1861,16 @@ Panel {
               font.bold: true
             }
 
+            Text {
+              anchors.horizontalCenter: parent.horizontalCenter
+              bottomPadding: Style.space(4)
+              textFormat: Text.PlainText
+              text: root.endText
+              color: root.skin.muted
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+            }
+
             AMeter {
               visible: root.showMeter && root.channelUrl !== ""
               x: root.skin.gutter
@@ -1651,7 +1900,7 @@ Panel {
               width: parent.width - root.skin.gutter * 2
               topPadding: Style.space(4)
               spacing: Style.space(4)
-              readonly property real cell: (width - spacing * 2) / 3
+              readonly property real cell: (width - spacing * 3) / 4
 
               AButton {
                 width: controls.cell
@@ -1660,6 +1909,14 @@ Panel {
                 iconText: root.running ? "󰏤" : "󰐊"
                 text: root.running ? "Pause" : (root.phase === "idle" ? "Start" : "Resume")
                 onClicked: root.startOrPause()
+              }
+              AButton {
+                width: controls.cell
+                skin: root.skin
+                filled: true
+                text: "+5 min"
+                enabled: root.phase !== "idle"
+                onClicked: root.extend()
               }
               // Ends this phase early, so it's named after what comes next.
               AButton {
@@ -1802,12 +2059,50 @@ Panel {
               }
             }
 
+            // ---- What today adds up to, and the goal for it.
+            ASection {
+              width: parent.width
+              skin: root.skin
+              title: "Today"
+              summary: root.todayText
+              expanded: root.openSection === "today"
+              onClicked: root.toggleSection("today")
+
+              Rectangle {
+                visible: root.dailyGoal > 0
+                width: parent.width
+                height: Style.space(4)
+                color: root.skin.raised
+
+                Rectangle {
+                  width: parent.width * Math.min(1, root.todaySessions / Math.max(1, root.dailyGoal))
+                  height: parent.height
+                  color: root.skin.accent
+                }
+              }
+
+              ALabel { skin: root.skin; text: "Daily goal (sessions)" }
+
+              AStepper {
+                id: goalStepper
+                width: parent.width
+                skin: root.skin
+                from: 0
+                to: 30
+                zeroText: "No goal"
+                value: root.dailyGoal
+                onPicked: function(v) { root.saveSettings({ dailyGoal: v }) }
+                onFinished: keyCatcher.forceActiveFocus()
+              }
+            }
+
             // ---- Focus and break length.
             ASection {
               width: parent.width
               skin: root.skin
               title: "Length"
-              summary: root.focusMinutes + " / " + root.breakMinutes + " min"
+              summary: root.focusMinutes + " / " + root.breakMinutes
+                + (root.longBreakEvery > 0 ? " / " + root.longBreakMinutes : "") + " min"
               expanded: root.openSection === "length"
               onClicked: root.toggleSection("length")
 
@@ -1847,44 +2142,39 @@ Panel {
 
               ALabel { skin: root.skin; text: "Break (minutes)" }
 
-              Row {
-                id: breakRow
+              AStepper {
+                id: breakStepper
                 width: parent.width
-                spacing: Style.space(4)
+                skin: root.skin
+                value: root.breakMinutes
+                onPicked: function(v) { root.saveSettings({ breakMinutes: v }) }
+                onFinished: keyCatcher.forceActiveFocus()
+              }
 
-                AButton {
-                  width: Style.space(48)
-                  skin: root.skin
-                  filled: true
-                  iconText: "󰍴"
-                  enabled: root.breakMinutes > 1
-                  onClicked: root.saveSettings({ breakMinutes: root.breakMinutes - 1 })
-                }
-                AField {
-                  id: breakField
-                  width: breakRow.width - Style.space(96) - breakRow.spacing * 2
-                  skin: root.skin
-                  horizontalAlignment: TextInput.AlignHCenter
-                  validator: IntValidator { bottom: 1; top: 120 }
-                  onAccepted: {
-                    root.saveSettings({ breakMinutes: parseInt(text, 10) })
-                    keyCatcher.forceActiveFocus()
-                  }
-                  Keys.onEscapePressed: keyCatcher.forceActiveFocus()
-                  // Typing replaces text, so follow the setting only while not typing.
-                  Binding on text {
-                    when: !breakField.activeFocus
-                    value: String(root.breakMinutes)
-                  }
-                }
-                AButton {
-                  width: Style.space(48)
-                  skin: root.skin
-                  filled: true
-                  iconText: "󰐕"
-                  enabled: root.breakMinutes < 120
-                  onClicked: root.saveSettings({ breakMinutes: root.breakMinutes + 1 })
-                }
+              ALabel { skin: root.skin; text: "Long break after (sessions)" }
+
+              AStepper {
+                id: longEveryStepper
+                width: parent.width
+                skin: root.skin
+                from: 0
+                to: 12
+                zeroText: "Never"
+                value: root.longBreakEvery
+                onPicked: function(v) { root.saveSettings({ longBreakEvery: v }) }
+                onFinished: keyCatcher.forceActiveFocus()
+              }
+
+              ALabel { visible: root.longBreakEvery > 0; skin: root.skin; text: "Long break (minutes)" }
+
+              AStepper {
+                id: longBreakStepper
+                visible: root.longBreakEvery > 0
+                width: parent.width
+                skin: root.skin
+                value: root.longBreakMinutes
+                onPicked: function(v) { root.saveSettings({ longBreakMinutes: v }) }
+                onFinished: keyCatcher.forceActiveFocus()
               }
 
               Text {
@@ -2009,6 +2299,13 @@ Panel {
                   label: "Audio meter"
                   checked: root.showMeter
                   onClicked: root.saveSettings({ meter: !root.showMeter })
+                }
+                ASetting {
+                  width: parent.width
+                  skin: root.skin
+                  label: "24-hour times"
+                  checked: root.clock24
+                  onClicked: root.saveSettings({ clock24: !root.clock24 })
                 }
                 ASetting {
                   width: parent.width
