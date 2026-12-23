@@ -35,8 +35,8 @@ session to TickTick.
 ## Requirements
 
 Omarchy with the Quickshell-based `omarchy-shell`, plus `mpv`, `yt-dlp`,
-`jq`, `curl`, `python3`, `stdbuf` (coreutils) and PipeWire's `pw-play`, `pw-record` and
-`pw-link`. All of them ship with Omarchy or are available in the Arch repositories.
+`jq`, `curl`, `python3`, `stdbuf` (coreutils), `setpriv` (util-linux) and PipeWire's
+`pw-play`, `pw-record` and `pw-link`. All of them ship with Omarchy or are available in the Arch repositories.
 
 ## Install
 
@@ -47,7 +47,7 @@ omarchy plugin enable alessandrobelli.pomodoro --section center
 
 Plugins run as unsandboxed code inside the shell, so `omarchy plugin add`
 installs it disabled until you enable it. Read the code first if you like:
-it's two QML files, a small shell script and the meter's Python script.
+it's two QML files, two small shell scripts and the meter's Python script.
 
 Update later with `omarchy plugin update alessandrobelli.pomodoro`.
 

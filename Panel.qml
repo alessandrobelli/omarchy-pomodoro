@@ -922,6 +922,7 @@ Panel {
   // ---- Music: mpv plays the YouTube live stream through yt-dlp.
 
   readonly property string mpvSocket: root.runtimeDir + "/mpv.sock"
+  readonly property string ytdlpScript: Qt.resolvedUrl("ytdlp.sh").toString().replace(/^file:\/\//, "")
   readonly property bool musicWanted: running && channelUrl !== ""
     && (phase === "focus" || (phase === "break" && !stopMusicOnBreak))
   readonly property bool musicShouldPlay: isOwner && musicWanted
@@ -978,6 +979,7 @@ Panel {
       "python3", "-I", "-c", root.quitOldMpv, root.mpvSocket,
       "mpv", "--no-video", "--no-terminal", "--sid=no", "--loop-file=inf",
       "--ytdl-format=bestaudio/best",
+      "--script-opts-append=ytdl_hook-ytdl_path=" + root.ytdlpScript,
       "--volume=" + root.volume,
       "--audio-client-name=" + root.playerName,
       "--input-ipc-server=" + root.mpvSocket,

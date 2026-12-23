@@ -49,7 +49,7 @@ release: every other file read, every other `jq` call, every other process.
   on another bar a moment before?
 - What happens if the panel is destroyed or the shell killed right after this line? A
   child process that has to finish must not be a direct child of the shell; one that has
-  to stop (mpv, `pw-record`) needs `PR_SET_PDEATHSIG`.
+  to stop (mpv, its `yt-dlp`, `pw-record`) needs `PR_SET_PDEATHSIG`.
 - Is something started while its previous run is still ending, and does it then start?
 - Is anything remembered by a number the system reuses (PipeWire ids, pids)?
 
