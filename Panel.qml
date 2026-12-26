@@ -296,7 +296,7 @@ Panel {
   // Counts a finished focus, with the parts before any task switch, towards the day it
   // ended on. As with TickTick, less than a minute is nothing.
   function countFocus(endMs, s) {
-    var active = focusSpan(endMs, s).active + s.switchedMs
+    var active = Math.max(0, focusSpan(endMs, s).active) + Math.max(0, s.switchedMs || 0)
     if (active < 60000) return false
     var day = dayOf(endMs)
     if (day !== dayKey) {
@@ -414,7 +414,7 @@ Panel {
     if (phase === "idle") saveState()
   }
 
-  onIsOwnerChanged: { logExpiredFocus(); adoptPendingAccount(); writeMusicState() }
+  onIsOwnerChanged: { logExpiredFocus(); adoptPendingAccount(); Qt.callLater(writeMusicState) }
   onHasTokenChanged: logExpiredFocus()
 
   // Requests go to ticktick.sh as one JSON line on stdin, never as arguments,
@@ -569,7 +569,7 @@ Panel {
     if (phase === "focus" && focusStartedAt > 0 && forPhase === phaseId) {
       var now = Date.now()
       logFocus(now, t)
-      switchedMs += focusSpan(now, root).active
+      switchedMs += Math.max(0, focusSpan(now, root).active)
       focusStartedAt = now
       pauseMs = 0
       bindFocusAccount()
@@ -894,6 +894,12 @@ Panel {
     return /^[0-9a-f]{16}$/.test(a) ? a : ""
   }
 
+  function finiteNonNeg(value, max) {
+    var n = Number(value)
+    if (!Number.isFinite(n) || n < 0) return 0
+    return max !== undefined ? Math.min(max, n) : n
+  }
+
   function restoreState(raw) {
     var first = !stateRestored
     stateRestored = true
@@ -911,16 +917,16 @@ Panel {
     }
     // Two quick saves: the first one can still be read back after the second was made.
     // Applying it would undo the second here while the file says otherwise.
-    var savedRev = Number(saved.rev) || 0
+    var savedRev = finiteNonNeg(saved.rev, Number.MAX_SAFE_INTEGER)
     if (!first && savedRev < rev) return
     rev = Math.max(rev, savedRev)
     // Another copy has written newer state, so it dealt with the expired focus.
     if (!first) expiredFocus = null
     var day = saved.day
-    if (day && /^\d{4}-\d\d-\d\d$/.test(day.date)) {
+    if (day && typeof day === "object" && typeof day.date === "string" && /^\d{4}-\d\d-\d\d$/.test(day.date)) {
       dayKey = day.date
-      daySessions = Math.max(0, Math.floor(Number(day.sessions) || 0))
-      dayMs = Math.max(0, Number(day.ms) || 0)
+      daySessions = Math.floor(finiteNonNeg(day.sessions, 10000))
+      dayMs = finiteNonNeg(day.ms, 86400000)
     }
     var active = saved.phase === "focus" || saved.phase === "break"
     if (first && !active) return
@@ -931,7 +937,7 @@ Panel {
       if (saved.phase === "focus" && saved.focusStartedAt > 0) {
         expiredFocus = { endsAt: saved.endsAt, focusStartedAt: saved.focusStartedAt,
           focusAccount: restoredAccount(saved), pauseMs: saved.pauseMs || 0, pausedAt: 0,
-          switchedMs: Math.max(0, Number(saved.switchedMs) || 0) }
+          switchedMs: finiteNonNeg(saved.switchedMs, 600 * 60000) }
         // Added to the day as it was saved, before this focus ended. Until this copy (or
         // another) saves, a restart starts from that same day again, so it counts once.
         countFocus(saved.endsAt, expiredFocus)
@@ -940,10 +946,10 @@ Panel {
       return
     }
     phaseId = saved.phaseId || 0
-    phaseMs = Math.max(0, Number(saved.phaseMs) || 0)
-    switchedMs = Math.max(0, Number(saved.switchedMs) || 0)
+    phaseMs = finiteNonNeg(saved.phaseMs, 600 * 60000)
+    switchedMs = finiteNonNeg(saved.switchedMs, 600 * 60000)
     longBreak = saved.longBreak === true && saved.phase === "break"
-    cycleDone = Math.max(0, Math.floor(Number(saved.cycleDone) || 0))
+    cycleDone = Math.floor(finiteNonNeg(saved.cycleDone, 100))
     // Another copy's pending lookup is still running there; after a restart it isn't.
     // A late snapshot saying "pending" never replaces an account already confirmed for
     // the same segment.
@@ -1192,10 +1198,10 @@ Panel {
 
   // Goes straight to the owner's mpv socket, so any bar's slider works.
   function applyVolume(value) {
-    if (!musicWanted) return
+    if (!musicWanted || !runtimeReady) return
     volumeProc.command = [
       "python3", "-I", "-c",
-      "import socket,sys\ns=socket.socket(socket.AF_UNIX)\ns.connect(sys.argv[1])\ns.sendall(sys.argv[2].encode()+b'\\n')",
+      "import socket,sys\ntry:\n s=socket.socket(socket.AF_UNIX)\n s.settimeout(1)\n s.connect(sys.argv[1])\n s.sendall(sys.argv[2].encode()+b'\\n')\n s.close()\nexcept OSError:\n pass\n",
       root.mpvSocket,
       JSON.stringify({ command: ["set_property", "volume", value] })
     ]
@@ -1571,7 +1577,7 @@ Panel {
         selectAll()
       }
       onAccepted: {
-        aStepper.picked(parseInt(text, 10))
+        if (acceptableInput) aStepper.picked(parseInt(text, 10))
         aStepper.finished()
       }
       Keys.onEscapePressed: aStepper.finished()

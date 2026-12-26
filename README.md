@@ -10,15 +10,17 @@ session to TickTick.
 
 - **Bar countdown**: a timer icon next to the clock that turns into the time
   left while a session runs (a cup during breaks, dimmed while paused).
-- **Compact panel**: the countdown and start / pause / break / reset stay on
-  top (**Break** ends a focus early, and reads **Focus** during a break); **Task**, **Length** and **Music** are sections that open one at a time
+- **Compact panel**: the countdown and start / pause / +5 min / break / reset stay on
+  top (**Break** ends a focus early, and reads **Focus** during a break); **Task**, **Today**, **Length** and **Music** are sections that open one at a time
   and show what's set while closed. Settings are behind the gear, and the panel
   scrolls if it ever outgrows the screen.
 - **Focus music**:
   - any YouTube link, live stream or video (videos loop), played through
     `mpv` and `yt-dlp` with no browser and no ads;
   - built-in ambient sounds that work offline: rain, rain on a roof, white
-    noise and brown noise.
+    noise and brown noise;
+  - shows a loading indicator in the **Music** row and meter while a stream
+    connects or reconnects.
 - **Audio meter**: a Winamp-style spectrum of the music while the panel is
   open, which you can turn off in the settings. It listens to the plugin's own
   player only, never the microphone.

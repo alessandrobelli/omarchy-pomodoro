@@ -13,6 +13,7 @@ import cmath
 import ctypes
 import math
 import os
+import re
 import select
 import signal
 import subprocess
@@ -30,6 +31,8 @@ BANDS = 24
 LOW, HIGH = 60.0, 8000.0
 RANGE_DB = 36.0
 
+if len(sys.argv) < 2 or not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", sys.argv[1]):
+    sys.exit(1)
 player = sys.argv[1]
 node = "%s-meter-%d" % (player, os.getpid())
 
@@ -58,6 +61,7 @@ def stop(*_):
 
 signal.signal(signal.SIGTERM, stop)
 signal.signal(signal.SIGINT, stop)
+ctypes.CDLL(None).prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
 
 
 def keep_linked():
