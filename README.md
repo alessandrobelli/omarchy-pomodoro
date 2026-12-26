@@ -54,7 +54,7 @@ omarchy plugin enable alessandrobelli.pomodoro --section center
 
 Plugins run as unsandboxed code inside the shell, so `omarchy plugin add`
 installs it disabled until you enable it. Read the code first if you like:
-it's two QML files, two small shell scripts and the meter's Python script.
+it's two QML files, two small shell scripts, a tiny mpv Lua script and the meter's Python script.
 
 Update later with `omarchy plugin update alessandrobelli.pomodoro`.
 
@@ -172,7 +172,7 @@ requests.
 |---|---|
 | Settings, including the picked task (its title, project and ids) and music links | This widget's entry in `~/.config/omarchy/shell.json`; leave it out if you publish your dotfiles |
 | Timer state, and today's sessions and time | `~/.local/state/omarchy/pomodoro.json` |
-| Owner lock, requests between bars, mpv socket | `$XDG_RUNTIME_DIR/alessandrobelli-pomodoro/` (mode 0700; `~/.local/state/omarchy/alessandrobelli-pomodoro/` without `XDG_RUNTIME_DIR`) |
+| Owner lock, requests between bars, mpv socket and player status | `$XDG_RUNTIME_DIR/alessandrobelli-pomodoro/` (mode 0700; `~/.local/state/omarchy/alessandrobelli-pomodoro/` without `XDG_RUNTIME_DIR`) |
 | TickTick token | `~/.config/omarchy/ticktick-token` |
 | Unsent TickTick sessions | `~/.local/state/omarchy/pomodoro-ticktick-queue.jsonl` (plus `.lock` and `.send` lock files) |
 | TickTick helper scratch folders (curl config with the token, removed after each request; a leftover from a killed helper, one no running helper holds, is removed on the next run) | `$XDG_RUNTIME_DIR/pomodoro-ticktick.*`, or `~/.local/state/omarchy/pomodoro-ticktick.*` without `XDG_RUNTIME_DIR` |

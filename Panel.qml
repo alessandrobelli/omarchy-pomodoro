@@ -414,7 +414,7 @@ Panel {
     if (phase === "idle") saveState()
   }
 
-  onIsOwnerChanged: { logExpiredFocus(); adoptPendingAccount() }
+  onIsOwnerChanged: { logExpiredFocus(); adoptPendingAccount(); writeMusicState() }
   onHasTokenChanged: logExpiredFocus()
 
   // Requests go to ticktick.sh as one JSON line on stdin, never as arguments,
@@ -742,6 +742,7 @@ Panel {
     || (Quickshell.env("HOME") + "/.local/state/omarchy")
   readonly property string runtimeDir: runtimeBase + "/alessandrobelli-pomodoro"
   property bool runtimeReady: false
+  onRuntimeReadyChanged: writeMusicState()
   property bool runtimeUnsafe: false
   readonly property string runtimeSetup: 'd=$1\n'
     + 'mkdir -p "$(dirname "$d")" && mkdir -p -m 700 "$d" 2>/dev/null\n'
@@ -798,24 +799,26 @@ Panel {
     id: safe
     property string path: ""
     property int maxBytes: 65536
+    property bool watch: true
     property bool ready: false
     property bool again: false
     signal loaded(string text)
     signal loadFailed()
     function setText(text) { view.setText(text) }
     function reload() {
-      if (path === "") return
+      if (path === "" || !watch) return
       if (reader.running) again = true
       else reader.running = true
     }
-    onPathChanged: if (ready) reload()
-    Component.onCompleted: { ready = true; reload() }
+    onPathChanged: if (ready && watch) reload()
+    onWatchChanged: if (ready && watch) reload()
+    Component.onCompleted: { ready = true; if (watch) reload() }
 
     FileView {
       id: view
       path: safe.path
       preload: false
-      watchChanges: true
+      watchChanges: safe.watch
       printErrors: false
       onFileChanged: safe.reload()
     }
@@ -1023,24 +1026,92 @@ Panel {
 
   readonly property string mpvSocket: root.runtimeDir + "/mpv.sock"
   readonly property string ytdlpScript: Qt.resolvedUrl("ytdlp.sh").toString().replace(/^file:\/\//, "")
+  readonly property string mpvStateScript: Qt.resolvedUrl("mpv-state.lua").toString().replace(/^file:\/\//, "")
   readonly property bool musicWanted: running && channelUrl !== ""
     && (phase === "focus" || (phase === "break" && !stopMusicOnBreak))
   readonly property bool musicShouldPlay: isOwner && musicWanted
   property bool musicStopping: false
   property string playingUrl: ""
   property int musicFailures: 0
+  property string ownerMusicState: "idle"   // idle | loading | playing
+  property string sharedMusicState: "idle"  // idle | loading | playing
+  readonly property string rawMusicState: musicWanted ? (isOwner ? ownerMusicState : sharedMusicState) : "idle"
+  property string prevRawMusicState: "idle"
+  property bool musicLoading: false
+  property string lastMusicStateText: ""
+
+  function setOwnerMusicState(state) {
+    if (ownerMusicState === state) return
+    ownerMusicState = state
+    writeMusicState()
+  }
+
+  function writeMusicState() {
+    if (!isOwner) {
+      lastMusicStateText = ""
+      return
+    }
+    if (!runtimeReady) return
+    var text = ownerMusicState + "\n"
+    if (text === lastMusicStateText) return
+    lastMusicStateText = text
+    musicStateFile.setText(text)
+  }
+
+  SafeFile {
+    id: musicStateFile
+    path: root.runtimeReady ? root.runtimeDir + "/music.state" : ""
+    maxBytes: 64
+    watch: !root.isOwner
+    onLoaded: function(text) {
+      var s = String(text || "").trim()
+      root.sharedMusicState = (s === "loading" || s === "playing") ? s : "idle"
+    }
+    onLoadFailed: root.sharedMusicState = "idle"
+  }
+
+  onRawMusicStateChanged: {
+    var prev = prevRawMusicState
+    prevRawMusicState = rawMusicState
+    if (rawMusicState === "loading") {
+      // Network streams always take seconds: show loading right away on fresh start,
+      // but wait 300 ms for local sounds (~130 ms) and brief rebuffer/loop blips (~10 ms).
+      if (prev === "idle" && streamSelected) {
+        musicLoadDelay.stop()
+        musicLoading = true
+      } else if (!musicLoading) {
+        musicLoadDelay.restart()
+      }
+    } else {
+      musicLoadDelay.stop()
+      musicLoading = false
+    }
+  }
+
+  Timer {
+    id: musicLoadDelay
+    interval: 300
+    onTriggered: if (root.rawMusicState === "loading") root.musicLoading = true
+  }
 
   onMusicShouldPlayChanged: syncMusic()
   onChannelUrlChanged: {
     // Another channel gets a fresh start, also after the last one was given up on.
     musicFailures = 0
-    if (mpvProc.running) restartMusic()
+    if (!musicShouldPlay) syncMusic()
+    else if (mpvProc.running) restartMusic()
     else Qt.callLater(syncMusic)
   }
 
   function syncMusic() {
-    if (musicShouldPlay && !mpvProc.running) startMusic()
-    else if (!musicShouldPlay && mpvProc.running) stopMusic()
+    if (musicShouldPlay) {
+      if (!mpvProc.running) startMusic()
+    } else {
+      retryTimer.stop()
+      restartTimer.stop()
+      if (mpvProc.running) stopMusic()
+      else setOwnerMusicState("idle")
+    }
   }
 
   // Runs before mpv, then becomes it: an mpv left playing by a shell that
@@ -1071,10 +1142,14 @@ Panel {
   function startMusic() {
     if (!playableUrl(channelUrl)) {
       console.warn("pomodoro: ignoring a music entry that isn't an http(s) link or a built-in sound")
+      setOwnerMusicState("idle")
       return
     }
+    retryTimer.stop()
+    restartTimer.stop()
     musicStopping = false
     playingUrl = channelUrl
+    setOwnerMusicState("loading")
     mpvProc.command = [
       "python3", "-I", "-c", root.quitOldMpv, root.mpvSocket,
       "mpv", "--no-video", "--no-terminal", "--sid=no", "--loop-file=inf",
@@ -1084,19 +1159,23 @@ Panel {
       "--audio-client-name=" + root.playerName,
       "--input-ipc-server=" + root.mpvSocket,
       "--force-media-title=Pomodoro · " + (channelName(playingUrl) || "music"),
+      "--script=" + root.mpvStateScript,
       // Everything after this is a file or URL, never an option.
       "--", playingUrl
     ]
     mpvProc.running = true
   }
 
-  function stopMusic() {
+  function stopMusic(keepLoading) {
     musicStopping = true
+    if (!keepLoading) setOwnerMusicState("idle")
     mpvProc.running = false
   }
 
   function restartMusic() {
-    stopMusic()
+    retryTimer.stop()
+    if (musicShouldPlay) setOwnerMusicState("loading")
+    stopMusic(musicShouldPlay)
     restartTimer.restart()
   }
 
@@ -1125,19 +1204,33 @@ Panel {
 
   Process {
     id: mpvProc
+    stdout: SplitParser {
+      onRead: function(line) {
+        if (root.musicStopping || !root.musicShouldPlay) return
+        var l = String(line || "").trim()
+        if (l === "pomodoro:playing") root.setOwnerMusicState("playing")
+        else if (l === "pomodoro:loading") root.setOwnerMusicState("loading")
+        else if (l === "pomodoro:paused") root.setOwnerMusicState("idle")
+      }
+    }
     onExited: function(exitCode) {
       if (root.musicStopping) {
         // Resumed while the old mpv was still on its way out: start again now.
         if (!restartTimer.running) Qt.callLater(root.syncMusic)
         return
       }
-      if (!root.musicShouldPlay) return
+      if (!root.musicShouldPlay) {
+        root.setOwnerMusicState("idle")
+        return
+      }
       // The stream dropped or never started; retry a couple of times.
       root.musicFailures += 1
       if (root.musicFailures <= 2) {
+        root.setOwnerMusicState("loading")
         retryTimer.restart()
       } else {
         root.musicFailures = 0
+        root.setOwnerMusicState("idle")
         root.notify("󰝛", "Music stopped", "Couldn't play " + (root.channelName(root.playingUrl) || "the stream") + ". The timer keeps running.")
       }
     }
@@ -1296,7 +1389,10 @@ Panel {
     var lines = [(phase === "focus" ? "Focus" : longBreak ? "Long break" : "Break")
       + (paused ? ", paused" : ", ends at " + clockText(endsAt))]
     if (phase === "focus" && task && task.title) lines.push(fit(String(task.title).replace(/</g, "‹").replace(/\s+/g, " "), 60))
-    if (musicWanted) lines.push("Scroll for volume: " + (scrolledVolume >= 0 ? scrolledVolume : volume) + "%")
+    if (musicWanted) {
+      if (musicLoading) lines.push("Loading " + fit(String(channelName(channelUrl) || "music").replace(/</g, "‹").replace(/\s+/g, " "), 60) + "…")
+      else lines.push("Scroll for volume: " + (scrolledVolume >= 0 ? scrolledVolume : volume) + "%")
+    }
     return lines.join("\n")
   }
 
@@ -1553,8 +1649,27 @@ Panel {
     property var holds: []
     property real lastFrame: 0
     property string drawn: ""
+    property bool loading: false
+    property bool animate: false
+    property real loadPhase: 0
 
     implicitHeight: Style.space(30)
+
+    onLoadingChanged: {
+      if (loading) loadPhase = 0
+      drawn = ""
+      requestPaint()
+    }
+
+    Timer {
+      interval: 55
+      repeat: true
+      running: aMeter.loading && aMeter.animate && !Style.reduceMotion
+      onTriggered: {
+        aMeter.loadPhase = (aMeter.loadPhase + 0.032) % 1.0
+        aMeter.requestPaint()
+      }
+    }
 
     onLevelsChanged: {
       // Speeds are per second, so the motion is the same at any frame rate.
@@ -1582,7 +1697,7 @@ Panel {
       peaks = nextPeaks
       holds = nextHolds
       // Most small changes don't light or clear a segment.
-      if (picture !== drawn) {
+      if (!loading && picture !== drawn) {
         drawn = picture
         requestPaint()
       }
@@ -1596,19 +1711,33 @@ Panel {
       var gap = 2, step = 3
       var w = (width - gap * (bands - 1)) / bands
       var rows = Math.floor(height / step)
+      var t = loadPhase < 0.5 ? loadPhase * 2 : (1 - loadPhase) * 2
+      var s = t * t * (3 - 2 * t)
+      var center = s * (bands - 1)
       for (var i = 0; i < bands; i++) {
         var x = Math.round(i * (w + gap))
         var bw = Math.round(i * (w + gap) + w) - x
         // The bottom row stays lit faintly, so the meter is there in silence.
         ctx.fillStyle = skin.raised
         ctx.fillRect(x, height - 2, bw, 2)
-        ctx.fillStyle = skin.accent
-        var lit = Math.round((shown[i] || 0) * rows)
-        for (var r = 0; r < lit; r++) ctx.fillRect(x, height - r * step - 2, bw, 2)
-        var top = Math.round((peaks[i] || 0) * rows)
-        if (top > 0) {
-          ctx.fillStyle = skin.text
-          ctx.fillRect(x, height - (top - 1) * step - 2, bw, 2)
+        if (loading) {
+          ctx.fillStyle = skin.accent
+          if (Style.reduceMotion) {
+            if (i >= 9 && i <= 14) ctx.fillRect(x, height - 2, bw, 2)
+          } else {
+            var d = i - center
+            var litLoad = Math.round(3 * Math.exp(-(d * d) / 5.5))
+            for (var rl = 0; rl < litLoad; rl++) ctx.fillRect(x, height - rl * step - 2, bw, 2)
+          }
+        } else {
+          ctx.fillStyle = skin.accent
+          var lit = Math.round((shown[i] || 0) * rows)
+          for (var r = 0; r < lit; r++) ctx.fillRect(x, height - r * step - 2, bw, 2)
+          var top = Math.round((peaks[i] || 0) * rows)
+          if (top > 0) {
+            ctx.fillStyle = skin.text
+            ctx.fillRect(x, height - (top - 1) * step - 2, bw, 2)
+          }
         }
       }
     }
@@ -1621,6 +1750,8 @@ Panel {
     property string title: ""
     property string summary: ""
     property bool expanded: false
+    property bool busy: false
+    property bool animateBusy: false
     default property alias content: aBody.data
     signal clicked()
 
@@ -1665,19 +1796,45 @@ Panel {
         font.pixelSize: Style.font.body
         font.weight: aSection.expanded ? Font.DemiBold : Font.Normal
       }
-      Text {
+      Row {
+        id: aSummaryRow
         anchors.left: aTitle.right
         anchors.leftMargin: Style.space(12)
         anchors.right: parent.right
         anchors.rightMargin: aSection.skin.gutter
         anchors.verticalCenter: parent.verticalCenter
-        horizontalAlignment: Text.AlignRight
-        elide: Text.ElideRight
-        textFormat: Text.PlainText
-        text: aSection.summary
-        color: aSection.skin.muted
-        font.family: aSection.skin.font
-        font.pixelSize: Style.font.bodySmall
+        layoutDirection: Qt.RightToLeft
+        spacing: Style.space(6)
+
+        Text {
+          id: aSummary
+          width: Math.min(implicitWidth, Math.max(0, aSummaryRow.width - (aSpinner.visible ? aSpinner.width + aSummaryRow.spacing : 0)))
+          anchors.verticalCenter: parent.verticalCenter
+          horizontalAlignment: Text.AlignRight
+          elide: Text.ElideRight
+          textFormat: Text.PlainText
+          text: aSection.summary
+          color: aSection.skin.muted
+          font.family: aSection.skin.font
+          font.pixelSize: Style.font.bodySmall
+        }
+        Text {
+          id: aSpinner
+          visible: aSection.busy
+          anchors.verticalCenter: parent.verticalCenter
+          textFormat: Text.PlainText
+          text: "󰦖"
+          color: aSection.skin.accent
+          font.family: aSection.skin.font
+          font.pixelSize: Style.font.bodySmall
+
+          RotationAnimator on rotation {
+            running: aSection.busy && aSection.animateBusy && !Style.reduceMotion && Style.duration(800) > 0
+            from: 0; to: 360
+            duration: Style.duration(800)
+            loops: Animation.Infinite
+          }
+        }
       }
       MouseArea {
         id: aHeaderMouse
@@ -1877,6 +2034,8 @@ Panel {
               width: parent.width - root.skin.gutter * 2
               skin: root.skin
               levels: root.meterLevels
+              loading: root.musicLoading
+              animate: root.opened && root.view === "main" && visible
             }
 
             Rectangle {
@@ -2192,7 +2351,9 @@ Panel {
               width: parent.width
               skin: root.skin
               title: "Music"
-              summary: root.channelUrl === "" ? "No music" : root.channelName(root.channelUrl)
+              busy: root.musicLoading
+              animateBusy: root.opened && root.view === "main"
+              summary: root.channelUrl === "" ? "No music" : root.musicLoading ? (root.channelName(root.channelUrl) ? "Loading · " + root.channelName(root.channelUrl) : "Loading…") : root.channelName(root.channelUrl)
               expanded: root.openSection === "music"
               onClicked: root.toggleSection("music")
 
